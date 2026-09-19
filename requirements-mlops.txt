@@ -1,0 +1,9 @@
+# ─── MLOPS / TRACKING ───
+mlflow==2.11.3
+sqlalchemy==1.4.54
+alembic<2
+protobuf<5
+
+# ─── MONITORING ───
+prometheus-client==0.20.0
+evidently==0.4.17

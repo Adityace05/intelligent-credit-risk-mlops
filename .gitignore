@@ -1,0 +1,67 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+env/
+.venv/
+
+# Data (DVC tracks this)
+data/raw/
+data/interim/
+data/processed/
+data/features/
+!data/raw/.gitkeep
+!data/interim/.gitkeep
+!data/processed/.gitkeep
+!data/features/.gitkeep
+
+# Models
+models/*.joblib
+models/*.pkl
+models/*.cbm
+models/*.txt
+
+# MLflow
+mlruns/
+
+# Airflow
+airflow/logs/
+airflow/*.cfg
+
+# Logs
+logs/
+*.log
+
+# DVC cache
+.dvc/cache/
+.dvc/tmp/
+
+# Environment
+.env
+.env.local
+
+# Kaggle
+kaggle.json
+.kaggle/
+access_token
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Grafana
+monitoring/grafana/data/
