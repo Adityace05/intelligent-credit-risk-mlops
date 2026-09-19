@@ -1,0 +1,46 @@
+# Project Configuration
+project:
+  name: "Credit Risk MLOps"
+  version: "1.0.0"
+  seed: 42
+
+# Paths
+paths:
+  data:
+    raw: "data/raw"
+    interim: "data/interim"
+    processed: "data/processed"
+    features: "data/features"
+  models: "models"
+  reports: "reports"
+  mlruns: "mlruns"
+  logs: "logs"
+
+# Data files
+data:
+  train_file: "application_train.csv"
+  test_file: "application_test.csv"
+  target_column: "TARGET"
+  id_column: "SK_ID_CURR"
+  
+  # Supporting tables
+  supplementary:
+    bureau: "bureau.csv"
+    bureau_balance: "bureau_balance.csv"
+    previous_application: "previous_application.csv"
+    pos_cash_balance: "POS_CASH_balance.csv"
+    installments_payments: "installments_payments.csv"
+    credit_card_balance: "credit_card_balance.csv"
+
+# EDA settings
+eda:
+  sample_size: 100000        # For faster plotting
+  max_categories: 20         # Max categorical values to plot
+  top_n_features: 15         # Top N features to analyze
+
+# ML settings (Phase 2+)
+training:
+  test_size: 0.2
+  val_size: 0.1
+  stratify: true
+  cv_folds: 5
