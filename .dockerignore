@@ -1,0 +1,55 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Virtual environments
+venv/
+env/
+.venv/
+.conda/
+
+# Data (not needed at serving time)
+data/raw/
+data/interim/
+data/processed/
+data/features/
+!data/features/.gitkeep
+
+# Training artifacts
+mlruns/
+catboost_info/
+reports/
+notebooks/
+tests/
+airflow/
+monitoring/
+docker/
+
+# Models (only need specific ones)
+models/*.joblib
+models/*.cbm
+models/lightgbm_model.pkl
+models/lightgbm_tuned_model.pkl
+# Keep: xgboost_model.pkl, feature_metadata.json, best_model_info.json
+
+# Git
+.git/
+.gitignore
+.dvc/
+.dvcignore
+
+# Config
+.env
+.env.local
+
+# Docs
+README.md
+*.md
+docs/
+
+# IDE
+.vscode/
+.idea/
+*.swp
