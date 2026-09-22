@@ -65,3 +65,13 @@ Thumbs.db
 
 # Grafana
 monitoring/grafana/data/
+
+# CatBoost
+catboost_info/
+
+# OOF predictions
+reports/oof/
+reports/oof_predictions.parquet
+
+# Large reports
+reports/*.parquet

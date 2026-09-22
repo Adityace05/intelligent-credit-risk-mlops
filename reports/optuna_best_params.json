@@ -1,0 +1,18 @@
+{
+  "best_auc": 0.7847000135270666,
+  "best_params": {
+    "learning_rate": 0.010485387725194618,
+    "num_leaves": 124,
+    "max_depth": 11,
+    "min_child_samples": 29,
+    "feature_fraction": 0.5909124836035503,
+    "bagging_fraction": 0.5917022549267169,
+    "bagging_freq": 4,
+    "reg_alpha": 0.12561043700013558,
+    "reg_lambda": 0.05342937261279776,
+    "min_split_gain": 0.2912291401980419
+  },
+  "best_trial": 1,
+  "n_trials_completed": 3,
+  "elapsed_min": 21.911852403481802
+}
