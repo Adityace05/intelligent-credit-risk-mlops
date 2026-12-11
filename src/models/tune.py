@@ -1,4 +1,5 @@
 """Optuna hyperparameter tuning for LightGBM"""
+
 import pandas as pd
 import numpy as np
 import optuna
@@ -12,13 +13,17 @@ from sklearn.model_selection import StratifiedKFold
 from src.models.utils import evaluate_model, print_metrics
 from src.models.train import load_features, prepare_data
 
-
 # Suppress Optuna verbose logs
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 
-def objective(trial: optuna.Trial, X: pd.DataFrame, y: np.ndarray,
-              n_folds: int = 3, seed: int = 42) -> float:
+def objective(
+    trial: optuna.Trial,
+    X: pd.DataFrame,
+    y: np.ndarray,
+    n_folds: int = 3,
+    seed: int = 42,
+) -> float:
     """
     Optuna objective function — returns mean ROC-AUC across folds.
     Uses 3-fold CV for speed (instead of 5).
@@ -54,7 +59,8 @@ def objective(trial: optuna.Trial, X: pd.DataFrame, y: np.ndarray,
 
         model = lgb.LGBMClassifier(**params)
         model.fit(
-            X_train, y_train,
+            X_train,
+            y_train,
             eval_set=[(X_val, y_val)],
             eval_metric="auc",
             callbacks=[lgb.early_stopping(50, verbose=False)],
@@ -74,12 +80,16 @@ def objective(trial: optuna.Trial, X: pd.DataFrame, y: np.ndarray,
     return mean_auc
 
 
-def tune_lgbm(X: pd.DataFrame, y: np.ndarray,
-              n_trials: int = 30, n_folds: int = 3,
-              timeout_min: int = 45) -> dict:
+def tune_lgbm(
+    X: pd.DataFrame,
+    y: np.ndarray,
+    n_trials: int = 30,
+    n_folds: int = 3,
+    timeout_min: int = 45,
+) -> dict:
     """
     Run Optuna tuning for LightGBM.
-    
+
     Args:
         n_trials: number of trials
         n_folds: CV folds per trial (3 for speed)
@@ -108,8 +118,10 @@ def tune_lgbm(X: pd.DataFrame, y: np.ndarray,
 
     def callback(study, trial):
         elapsed = (time.time() - t0) / 60
-        print(f"   [{elapsed:.1f}m] Trial {trial.number + 1}/{n_trials}: "
-              f"AUC={trial.value:.4f}  |  Best={study.best_value:.4f}")
+        print(
+            f"   [{elapsed:.1f}m] Trial {trial.number + 1}/{n_trials}: "
+            f"AUC={trial.value:.4f}  |  Best={study.best_value:.4f}"
+        )
 
     study.optimize(
         lambda trial: objective(trial, X, y, n_folds=n_folds),
@@ -140,9 +152,9 @@ def tune_lgbm(X: pd.DataFrame, y: np.ndarray,
     }
 
 
-def train_final_model(X: pd.DataFrame, y: np.ndarray,
-                       best_params: dict, n_folds: int = 5,
-                       seed: int = 42) -> dict:
+def train_final_model(
+    X: pd.DataFrame, y: np.ndarray, best_params: dict, n_folds: int = 5, seed: int = 42
+) -> dict:
     """Train final model with best params using 5-fold CV"""
     print(f"\n{'='*60}")
     print(f"🎯 Training Final Model with Best Params (5-fold CV)")
@@ -185,7 +197,8 @@ def train_final_model(X: pd.DataFrame, y: np.ndarray,
 
             model = lgb.LGBMClassifier(**params)
             model.fit(
-                X_train, y_train,
+                X_train,
+                y_train,
                 eval_set=[(X_val, y_val)],
                 eval_metric="auc",
                 callbacks=[
@@ -201,8 +214,10 @@ def train_final_model(X: pd.DataFrame, y: np.ndarray,
             fold_metrics.append(metrics)
             best_models.append(model)
 
-            print(f"   Fold {fold} AUC: {metrics['roc_auc']:.4f}  |  "
-                  f"KS: {metrics['ks_statistic']:.4f}")
+            print(
+                f"   Fold {fold} AUC: {metrics['roc_auc']:.4f}  |  "
+                f"KS: {metrics['ks_statistic']:.4f}"
+            )
 
             mlflow.log_metric(f"fold_{fold}_auc", metrics["roc_auc"])
 
@@ -230,6 +245,7 @@ def train_final_model(X: pd.DataFrame, y: np.ndarray,
         models_dir.mkdir(exist_ok=True)
         model_path = models_dir / "lightgbm_tuned_model.pkl"
         import joblib
+
         joblib.dump(best_model, model_path)
         print(f"\n💾 Saved: {model_path}")
 
@@ -237,11 +253,15 @@ def train_final_model(X: pd.DataFrame, y: np.ndarray,
         oof_dir = Path("reports/oof")
         oof_dir.mkdir(parents=True, exist_ok=True)
         oof_path = oof_dir / "lightgbm_tuned_oof.parquet"
-        pd.DataFrame({
-            "SK_ID_CURR": pd.read_parquet("data/features/train_features.parquet")["SK_ID_CURR"].values,
-            "y_true": y,
-            "y_pred": oof_preds,
-        }).to_parquet(oof_path, index=False)
+        pd.DataFrame(
+            {
+                "SK_ID_CURR": pd.read_parquet("data/features/train_features.parquet")[
+                    "SK_ID_CURR"
+                ].values,
+                "y_true": y,
+                "y_pred": oof_preds,
+            }
+        ).to_parquet(oof_path, index=False)
         mlflow.log_artifact(str(oof_path))
 
         run_id = run.info.run_id
@@ -256,9 +276,9 @@ def train_final_model(X: pd.DataFrame, y: np.ndarray,
 
 
 def main():
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("🚀 OPTUNA TUNING — LIGHTGBM CREDIT RISK")
-    print("="*60)
+    print("=" * 60)
 
     # Load
     df = load_features()
@@ -266,10 +286,11 @@ def main():
 
     # Tune
     tuning_results = tune_lgbm(
-        X, y,
-        n_trials=15,       # 15 trials
-        n_folds=3,         # 3-fold for speed
-        timeout_min=20,    # max 20 minutes
+        X,
+        y,
+        n_trials=15,  # 15 trials
+        n_folds=3,  # 3-fold for speed
+        timeout_min=20,  # max 20 minutes
     )
 
     # Save tuning results
@@ -280,7 +301,8 @@ def main():
 
     # Train final model with best params
     final_results = train_final_model(
-        X, y,
+        X,
+        y,
         best_params=tuning_results["best_params"],
         n_folds=5,
     )
@@ -295,7 +317,9 @@ def main():
     print(f"{'='*60}")
     print(f"   Baseline LightGBM:  0.7854")
     print(f"   Tuned LightGBM:     {final_results['oof_metrics']['roc_auc']:.4f}  ⭐")
-    print(f"   Improvement:        +{final_results['oof_metrics']['roc_auc'] - 0.7854:.4f}")
+    print(
+        f"   Improvement:        +{final_results['oof_metrics']['roc_auc'] - 0.7854:.4f}"
+    )
     print(f"   Model:              {final_results['model_path']}")
 
 
