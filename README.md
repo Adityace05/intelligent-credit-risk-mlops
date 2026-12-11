@@ -1,34 +1,36 @@
-# 🏦 Credit Risk MLOps — End-to-End ML System
+# 🏦 Credit Risk MLOps --- End-to-End ML System
 
-<div align="center">
-
-![Python](https://img.shields.io/badge/Python-3.11-blue?style=for-the-badge\&logo=python)
+::: {align="center"}
+![Python](https://img.shields.io/badge/Python-3.11-blue?style=for-the-badge&logo=python)
 ![XGBoost](https://img.shields.io/badge/XGBoost-2.0-red?style=for-the-badge)
 ![LightGBM](https://img.shields.io/badge/LightGBM-ML-green?style=for-the-badge)
-![FastAPI](https://img.shields.io/badge/FastAPI-0.111-009688?style=for-the-badge\&logo=fastapi)
-![Docker](https://img.shields.io/badge/Docker-2496ED?style=for-the-badge\&logo=docker)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.111-009688?style=for-the-badge&logo=fastapi)
+![Docker](https://img.shields.io/badge/Docker-2496ED?style=for-the-badge&logo=docker)
 ![MLflow](https://img.shields.io/badge/MLflow-2.11-0194E2?style=for-the-badge)
 ![Optuna](https://img.shields.io/badge/Optuna-3.6-4C8CBF?style=for-the-badge)
 
 ### An end-to-end credit-risk machine learning pipeline with feature engineering, experiment tracking, hyperparameter tuning, FastAPI serving, and Docker deployment.
 
-**Home Credit Default Risk • 307K+ Applications • 6 Relational Tables • 301 Engineered Features**
+**Home Credit Default Risk • 307K+ Applications • 6 Relational Tables •
+301 Engineered Features**
 
-[🌐 Live API](https://credit-risk-api-o0gj.onrender.com) ·
-[📖 API Docs](https://credit-risk-api-o0gj.onrender.com/docs) ·
-[❤️ Health Check](https://credit-risk-api-o0gj.onrender.com/health)
+[🌐 Live API](https://credit-risk-api-o0gj.onrender.com) · [📖 API
+Docs](https://credit-risk-api-o0gj.onrender.com/docs) · [❤️ Health
+Check](https://credit-risk-api-o0gj.onrender.com/health)
+:::
 
-</div>
-
----
+------------------------------------------------------------------------
 
 ## 🎯 Overview
 
-**Credit Risk MLOps** is an end-to-end machine learning system designed to estimate the probability of loan default using the **Home Credit Default Risk** dataset.
+**Credit Risk MLOps** is an end-to-end machine learning system designed
+to estimate the probability of loan default using the **Home Credit
+Default Risk** dataset.
 
-The project demonstrates how a traditional ML model can be taken beyond experimentation into a structured workflow covering:
+The project demonstrates how a traditional ML model can be taken beyond
+experimentation into a structured workflow covering:
 
-```text
+``` text
 Raw Data
    ↓
 Data Validation
@@ -50,58 +52,70 @@ Docker
 Cloud Deployment
 ```
 
-The dataset contains **307,511 loan applications** across multiple relational tables. The pipeline aggregates information from six tables and creates **301 engineered features** for model training.
+The dataset contains **307,511 loan applications** across multiple
+relational tables. The pipeline aggregates information from six tables
+and creates **301 engineered features** for model training.
 
 ### What this project demonstrates
 
-* Large tabular dataset processing
-* Memory-efficient data loading
-* Multi-table feature engineering
-* Credit-risk classification
-* Class-imbalance handling
-* Cross-validation
-* XGBoost / LightGBM / CatBoost comparison
-* Optuna hyperparameter optimization
-* MLflow experiment tracking
-* DVC-based data versioning
-* FastAPI model serving
-* Docker containerization
-* Cloud deployment using Render
-* Model metadata and health endpoints
+-   Large tabular dataset processing
+-   Memory-efficient data loading
+-   Multi-table feature engineering
+-   Credit-risk classification
+-   Class-imbalance handling
+-   Cross-validation
+-   XGBoost / LightGBM / CatBoost comparison
+-   Optuna hyperparameter optimization
+-   MLflow experiment tracking
+-   DVC-based data versioning
+-   FastAPI model serving
+-   Docker containerization
+-   Cloud deployment using Render
+-   Model metadata and health endpoints
 
----
+------------------------------------------------------------------------
 
 ## 📊 Model Performance
 
 The following results are from the experiments included in the project.
 
-| Model             |    ROC-AUC | KS Statistic | F1 — Default | Lift @ 10% |
-| ----------------- | ---------: | -----------: | -----------: | ---------: |
-| **XGBoost** ⭐     | **0.7862** |   **0.4331** |       0.2843 |  **3.72×** |
-| LightGBM Tuned    |     0.7861 |       0.4332 |       0.3170 |      3.69× |
-| LightGBM Baseline |     0.7854 |       0.4329 |       0.3001 |      3.70× |
+  ------------------------------------------------------------------------
+  Model                    ROC-AUC  KS Statistic        F1 ---  Lift @ 10%
+                                                       Default 
+  ------------------- ------------ ------------- ------------- -----------
+  **XGBoost** ⭐        **0.7862**    **0.4331**        0.2843   **3.72×**
+
+  LightGBM Tuned            0.7861        0.4332        0.3170       3.69×
+
+  LightGBM Baseline         0.7854        0.4329        0.3001       3.70×
+  ------------------------------------------------------------------------
 
 ### Metric Interpretation
 
-**ROC-AUC — 0.7862**
+**ROC-AUC --- 0.7862**
 
-Measures how well the model separates default and non-default applications across classification thresholds.
+Measures how well the model separates default and non-default
+applications across classification thresholds.
 
-**KS Statistic — 0.4331**
+**KS Statistic --- 0.4331**
 
-Measures the maximum separation between the cumulative distributions of the two classes.
+Measures the maximum separation between the cumulative distributions of
+the two classes.
 
-**Lift @ 10% — 3.72×**
+**Lift @ 10% --- 3.72×**
 
-Indicates that the highest-risk 10% segment captured approximately 3.72 times the default concentration relative to the overall population in the reported evaluation.
+Indicates that the highest-risk 10% segment captured approximately 3.72
+times the default concentration relative to the overall population in
+the reported evaluation.
 
-> ⚠️ These metrics are dataset/evaluation dependent and should not be interpreted as guarantees of real-world lending performance.
+> ⚠️ These metrics are dataset/evaluation dependent and should not be
+> interpreted as guarantees of real-world lending performance.
 
----
+------------------------------------------------------------------------
 
 # 🏗️ System Architecture
 
-```text
+``` text
 ┌─────────────────────────────────────────────────────────────┐
 │                     DATA LAYER                              │
 │                                                             │
@@ -167,74 +181,79 @@ Indicates that the highest-risk 10% segment captured approximately 3.72 times th
 └─────────────────────────────────────────────────────────────┘
 ```
 
----
+------------------------------------------------------------------------
 
 # 🧠 Machine Learning Pipeline
 
 ## 1. Data Processing
 
-The project works with six relational tables from the Home Credit dataset:
+The project works with six relational tables from the Home Credit
+dataset:
 
-* Application
-* Bureau
-* Previous Applications
-* POS Cash Balance
-* Installments Payments
-* Credit Card Balance
+-   Application
+-   Bureau
+-   Previous Applications
+-   POS Cash Balance
+-   Installments Payments
+-   Credit Card Balance
 
-The data is aggregated to the customer/application level before model training.
+The data is aggregated to the customer/application level before model
+training.
 
----
+------------------------------------------------------------------------
 
 ## 2. Feature Engineering
 
 The feature engineering pipeline generates **301 features** using:
 
-* Aggregation statistics
-* Ratios
-* Historical loan information
-* Bureau information
-* Payment behavior
-* Credit-card behavior
-* External credit scores
-* Age and employment-related features
-* Cross-table features
+-   Aggregation statistics
+-   Ratios
+-   Historical loan information
+-   Bureau information
+-   Payment behavior
+-   Credit-card behavior
+-   External credit scores
+-   Age and employment-related features
+-   Cross-table features
 
-The goal is to transform multiple relational tables into a single modeling dataset.
+The goal is to transform multiple relational tables into a single
+modeling dataset.
 
----
+------------------------------------------------------------------------
 
 ## 3. Class Imbalance
 
-Credit-default datasets are typically imbalanced, so the training pipeline includes model-specific class weighting.
+Credit-default datasets are typically imbalanced, so the training
+pipeline includes model-specific class weighting.
 
 ### LightGBM
 
-```python
+``` python
 is_unbalance=True
 ```
 
 ### XGBoost
 
-```python
+``` python
 scale_pos_weight=3
 ```
 
 ### CatBoost
 
-```python
+``` python
 auto_class_weights="Balanced"
 ```
 
-The project also uses stratified cross-validation and threshold tuning during evaluation.
+The project also uses stratified cross-validation and threshold tuning
+during evaluation.
 
----
+------------------------------------------------------------------------
 
 # 🔬 Model Training & Tuning
 
 Three tree-based gradient boosting approaches are evaluated:
 
-```text
+``` text
 LightGBM
    │
    ├── Baseline
@@ -251,58 +270,64 @@ CatBoost
 
 Optuna is used for hyperparameter optimization with:
 
-* TPE sampler
-* Median Pruner
-* Cross-validation based evaluation
+-   TPE sampler
+-   Median Pruner
+-   Cross-validation based evaluation
 
-This allows the training pipeline to search for better hyperparameter configurations rather than relying entirely on manually selected values.
+This allows the training pipeline to search for better hyperparameter
+configurations rather than relying entirely on manually selected values.
 
----
+------------------------------------------------------------------------
 
 # 📈 Evaluation Metrics
 
 The project evaluates models using credit-risk-oriented metrics:
 
-| Metric           | Purpose                                               |
-| ---------------- | ----------------------------------------------------- |
-| **ROC-AUC**      | Ranking/separation ability                            |
-| **KS Statistic** | Distribution separation                               |
-| **F1 Score**     | Default-class precision/recall balance                |
-| **Lift @ 10%**   | Concentration of defaults in the highest-risk segment |
+  -----------------------------------------------------------------------
+  Metric           Purpose
+  ---------------- ------------------------------------------------------
+  **ROC-AUC**      Ranking/separation ability
+
+  **KS Statistic** Distribution separation
+
+  **F1 Score**     Default-class precision/recall balance
+
+  **Lift @ 10%**   Concentration of defaults in the highest-risk segment
+  -----------------------------------------------------------------------
 
 Example:
 
-```text
+``` text
 ROC-AUC      → 0.7862
 KS           → 0.4331
 F1 Default   → 0.2843
 Lift @ 10%   → 3.72×
 ```
 
----
+------------------------------------------------------------------------
 
 # 🛠️ Tech Stack
 
-| Layer                     | Technology                  |
-| ------------------------- | --------------------------- |
-| **Language**              | Python 3.11                 |
-| **ML Models**             | XGBoost, LightGBM, CatBoost |
-| **Hyperparameter Tuning** | Optuna                      |
-| **Experiment Tracking**   | MLflow                      |
-| **Data Versioning**       | DVC                         |
-| **Feature Storage**       | Parquet                     |
-| **API**                   | FastAPI + Uvicorn           |
-| **Validation**            | Pydantic V2                 |
-| **Containerization**      | Docker                      |
-| **Cloud Deployment**      | Render                      |
-| **Explainability**        | SHAP                        |
-| **Data Processing**       | Pandas / NumPy              |
+  Layer                       Technology
+  --------------------------- -----------------------------
+  **Language**                Python 3.11
+  **ML Models**               XGBoost, LightGBM, CatBoost
+  **Hyperparameter Tuning**   Optuna
+  **Experiment Tracking**     MLflow
+  **Data Versioning**         DVC
+  **Feature Storage**         Parquet
+  **API**                     FastAPI + Uvicorn
+  **Validation**              Pydantic V2
+  **Containerization**        Docker
+  **Cloud Deployment**        Render
+  **Explainability**          SHAP
+  **Data Processing**         Pandas / NumPy
 
----
+------------------------------------------------------------------------
 
 # 📁 Project Structure
 
-```text
+``` text
 credit-risk-mlops/
 │
 ├── src/
@@ -347,41 +372,41 @@ credit-risk-mlops/
 └── .gitignore
 ```
 
----
+------------------------------------------------------------------------
 
 # 🚀 Quick Start
 
 ## 1. Clone Repository
 
-```bash
-git clone https://github.com/vaibhav07772/credit-risk-mlops.git
-cd credit-risk-mlops
+``` bash
+git clone https://github.com/Adityace05/intelligent-credit-risk-mlops.git
+cd intelligent-credit-risk-mlops
 ```
 
----
+------------------------------------------------------------------------
 
 ## 2. Create Conda Environment
 
-```bash
+``` bash
 conda create -n credit-risk python=3.11 -y
 conda activate credit-risk
 ```
 
----
+------------------------------------------------------------------------
 
 ## 3. Install Dependencies
 
-```bash
+``` bash
 pip install -r requirements.txt
 ```
 
 For API-only serving:
 
-```bash
+``` bash
 pip install -r requirements-api.txt
 ```
 
----
+------------------------------------------------------------------------
 
 # 📥 Download Dataset
 
@@ -389,7 +414,7 @@ This project uses the **Home Credit Default Risk** dataset.
 
 Download the dataset through Kaggle:
 
-```bash
+``` bash
 kaggle competitions download \
     -c home-credit-default-risk \
     -p data/raw
@@ -397,86 +422,87 @@ kaggle competitions download \
 
 Extract the downloaded archive:
 
-```bash
+``` bash
 cd data/raw
 tar -xf home-credit-default-risk.zip
 cd ../..
 ```
 
-> Make sure your Kaggle API credentials are configured before running the download command.
+> Make sure your Kaggle API credentials are configured before running
+> the download command.
 
----
+------------------------------------------------------------------------
 
 # ⚙️ Build Features
 
 Run the feature engineering pipeline:
 
-```bash
+``` bash
 python -m src.features.build_features
 ```
 
 Expected output:
 
-```text
+``` text
 data/features/train_features.parquet
 ```
 
 The generated dataset contains the engineered modeling features.
 
----
+------------------------------------------------------------------------
 
 # 🧪 Train Models
 
 ### LightGBM Baseline
 
-```bash
+``` bash
 python -m src.models.baseline
 ```
 
 ### Multi-Model Training
 
-```bash
+``` bash
 python -m src.models.train
 ```
 
 ### Optuna Hyperparameter Tuning
 
-```bash
+``` bash
 python -m src.models.tune
 ```
 
----
+------------------------------------------------------------------------
 
 # 📊 MLflow Experiment Tracking
 
 Start the MLflow UI:
 
-```bash
+``` bash
 mlflow ui --backend-store-uri mlruns --port 5000
 ```
 
 Open:
 
-```text
+``` text
 http://localhost:5000
 ```
 
 Experiments include:
 
-* LightGBM baseline
-* XGBoost
-* LightGBM tuned
-* Cross-validation metrics
-* Hyperparameters
-* Model evaluation results
+-   LightGBM baseline
+-   XGBoost
+-   LightGBM tuned
+-   Cross-validation metrics
+-   Hyperparameters
+-   Model evaluation results
 
----
+------------------------------------------------------------------------
 
 # 🚀 Run API Locally
 
 Start the FastAPI application:
 
-```bash
+``` bash
 uvicorn src.serving.app:app \
     --host 0.0.0.0 \
     --port 8000
@@ -484,56 +510,56 @@ uvicorn src.serving.app:app \
 
 API:
 
-```text
+``` text
 http://localhost:8000
 ```
 
 Interactive documentation:
 
-```text
+``` text
 http://localhost:8000/docs
 ```
 
----
+------------------------------------------------------------------------
 
 # 🐳 Docker
 
 Build the API image:
 
-```bash
+``` bash
 docker build -t credit-risk-api .
 ```
 
 Run the container:
 
-```bash
+``` bash
 docker run -p 8000:8000 credit-risk-api
 ```
 
 Then open:
 
-```text
+``` text
 http://localhost:8000/docs
 ```
 
----
+------------------------------------------------------------------------
 
 # 📡 API Endpoints
 
-| Method | Endpoint      | Description             |
-| ------ | ------------- | ----------------------- |
-| `GET`  | `/`           | Service information     |
-| `GET`  | `/health`     | Health and model status |
-| `GET`  | `/model/info` | Model metadata          |
-| `POST` | `/predict`    | Default-risk prediction |
+  Method   Endpoint        Description
+  -------- --------------- -------------------------
+  `GET`    `/`             Service information
+  `GET`    `/health`       Health and model status
+  `GET`    `/model/info`   Model metadata
+  `POST`   `/predict`      Default-risk prediction
 
----
+------------------------------------------------------------------------
 
 # 🔮 Prediction API
 
 ### Request
 
-```bash
+``` bash
 curl -X POST "https://credit-risk-api-o0gj.onrender.com/predict" \
   -H "Content-Type: application/json" \
   -d '{
@@ -554,7 +580,7 @@ curl -X POST "https://credit-risk-api-o0gj.onrender.com/predict" \
 
 ### Response
 
-```json
+``` json
 {
   "probability_default": 0.0384,
   "probability_repaid": 0.9616,
@@ -565,9 +591,10 @@ curl -X POST "https://credit-risk-api-o0gj.onrender.com/predict" \
 }
 ```
 
-> The API response shown above is an example response demonstrating the serving contract.
+> The API response shown above is an example response demonstrating the
+> serving contract.
 
----
+------------------------------------------------------------------------
 
 # 🌐 Live Deployment
 
@@ -585,15 +612,16 @@ https://credit-risk-api-o0gj.onrender.com/docs
 
 https://credit-risk-api-o0gj.onrender.com/health
 
----
+------------------------------------------------------------------------
 
 # ⚡ Serving Optimization
 
-The serving layer was optimized to avoid unnecessarily loading the complete feature dataset during API startup.
+The serving layer was optimized to avoid unnecessarily loading the
+complete feature dataset during API startup.
 
 ### Metadata-Based Loading
 
-```text
+``` text
 Full Parquet
 122 MB
    ↓
@@ -605,17 +633,18 @@ This reduces the amount of data required by the API during startup.
 
 The reported project measurements include:
 
-| Optimization                       |    Reported Result |
-| ---------------------------------- | -----------------: |
-| Application table memory reduction | **536 MB → 95 MB** |
-| Metadata size                      |          **19 KB** |
-| Feature parquet                    |         **122 MB** |
-| Docker image                       |         **611 MB** |
-| Reported startup time              |       **~0.3 sec** |
+  Optimization                              Reported Result
+  ------------------------------------ --------------------
+  Application table memory reduction     **536 MB → 95 MB**
+  Metadata size                                   **19 KB**
+  Feature parquet                                **122 MB**
+  Docker image                                   **611 MB**
+  Reported startup time                       **\~0.3 sec**
 
-These measurements depend on the local environment, model artifact, and deployment configuration.
+These measurements depend on the local environment, model artifact, and
+deployment configuration.
 
----
+------------------------------------------------------------------------
 
 # 🧠 Memory Optimization
 
@@ -623,7 +652,7 @@ The project includes a custom memory-reduction utility for tabular data.
 
 Example transformation:
 
-```text
+``` text
 Application Table
 
 Before:
@@ -636,13 +665,14 @@ Reduction:
 ~82%
 ```
 
-This allows the data-processing pipeline to operate within a more constrained local-memory environment.
+This allows the data-processing pipeline to operate within a more
+constrained local-memory environment.
 
----
+------------------------------------------------------------------------
 
 # 🔄 End-to-End MLOps Workflow
 
-```text
+``` text
              ┌──────────────┐
              │  Raw Dataset │
              └──────┬───────┘
@@ -694,7 +724,7 @@ This allows the data-processing pipeline to operate within a more constrained lo
           └───────────────────┘
 ```
 
----
+------------------------------------------------------------------------
 
 # 🎯 Key Technical Decisions
 
@@ -704,24 +734,25 @@ Large tabular datasets can consume significant RAM.
 
 The project uses:
 
-* Numeric dtype downcasting
-* Memory-aware data loading
-* Aggregation before final feature construction
-* Parquet-based feature storage
+-   Numeric dtype downcasting
+-   Memory-aware data loading
+-   Aggregation before final feature construction
+-   Parquet-based feature storage
 
 Reported application-table memory usage:
 
-```text
+``` text
 536 MB → 95 MB
 ```
 
----
+------------------------------------------------------------------------
 
 ## 2. Multi-Table Feature Engineering
 
-Instead of using only the application table, information from multiple historical tables is aggregated.
+Instead of using only the application table, information from multiple
+historical tables is aggregated.
 
-```text
+``` text
 6 Tables
    ↓
 Customer/Application-Level Aggregations
@@ -729,33 +760,35 @@ Customer/Application-Level Aggregations
 301 Engineered Features
 ```
 
-This incorporates historical financial behavior into the modeling dataset.
+This incorporates historical financial behavior into the modeling
+dataset.
 
----
+------------------------------------------------------------------------
 
 ## 3. Cross-Validation
 
-Models are evaluated using **5-fold cross-validation** to obtain more robust validation estimates than a single train/validation split.
+Models are evaluated using **5-fold cross-validation** to obtain more
+robust validation estimates than a single train/validation split.
 
----
+------------------------------------------------------------------------
 
 ## 4. Class-Imbalance Handling
 
 Different models use different class-weighting strategies:
 
-```text
+``` text
 LightGBM  → is_unbalance
 XGBoost   → scale_pos_weight
 CatBoost  → Balanced class weights
 ```
 
----
+------------------------------------------------------------------------
 
 ## 5. Hyperparameter Optimization
 
 Optuna searches for suitable model configurations using:
 
-```text
+``` text
 TPE Sampler
      +
 Median Pruner
@@ -763,43 +796,48 @@ Median Pruner
 Cross-Validation
 ```
 
----
+------------------------------------------------------------------------
 
 # 📊 Results Summary
 
-| Metric                         | Reported Result |
-| ------------------------------ | --------------: |
-| **ROC-AUC**                    |      **0.7862** |
-| **KS Statistic**               |      **0.4331** |
-| **F1 — Default**               |      **0.2843** |
-| **Lift @ 10%**                 |       **3.72×** |
-| **Training Time**              |          ~5 min |
-| **Reported Inference Latency** |          <50 ms |
+  Metric                             Reported Result
+  -------------------------------- -----------------
+  **ROC-AUC**                             **0.7862**
+  **KS Statistic**                        **0.4331**
+  **F1 --- Default**                      **0.2843**
+  **Lift @ 10%**                           **3.72×**
+  **Training Time**                          \~5 min
+  **Reported Inference Latency**             \<50 ms
 
-> Performance depends on the dataset split, preprocessing, hardware, serving configuration, and evaluation methodology. The reported values should therefore be treated as project experiment results rather than universal benchmarks.
+> Performance depends on the dataset split, preprocessing, hardware,
+> serving configuration, and evaluation methodology. The reported values
+> should therefore be treated as project experiment results rather than
+> universal benchmarks.
 
----
+------------------------------------------------------------------------
 
 # 🔍 Explainability
 
-The project includes **SHAP** in the technology stack for model explainability.
+The project includes **SHAP** in the technology stack for model
+explainability.
 
 Potential applications include:
 
-* Global feature importance
-* Individual prediction explanations
-* Feature contribution analysis
-* Understanding model behavior
+-   Global feature importance
+-   Individual prediction explanations
+-   Feature contribution analysis
+-   Understanding model behavior
 
-> Explainability outputs should be interpreted alongside model validation and domain review.
+> Explainability outputs should be interpreted alongside model
+> validation and domain review.
 
----
+------------------------------------------------------------------------
 
 # 🧪 Example Use Case
 
 Suppose an application contains:
 
-```text
+``` text
 Income              → ₹75,000
 Credit Requested    → ₹2,00,000
 Employment          → 8 years
@@ -808,9 +846,10 @@ External Scores     → available
 Historical Data     → available
 ```
 
-The API processes the application and returns an estimated default probability:
+The API processes the application and returns an estimated default
+probability:
 
-```text
+``` text
 Default Probability
         ↓
    Risk Band
@@ -820,7 +859,7 @@ Decision Output
 
 Example:
 
-```json
+``` json
 {
   "probability_default": 0.0384,
   "probability_repaid": 0.9616,
@@ -829,27 +868,30 @@ Example:
 }
 ```
 
-> This project output is an ML prediction example and should not be treated as an actual lending decision without appropriate validation, governance, compliance, and human/business review.
+> This project output is an ML prediction example and should not be
+> treated as an actual lending decision without appropriate validation,
+> governance, compliance, and human/business review.
 
----
+------------------------------------------------------------------------
 
 # 🚧 Future Enhancements
 
-The current system provides the core ML + serving workflow. Potential extensions include:
+The current system provides the core ML + serving workflow. Potential
+extensions include:
 
-* [ ] MLflow Model Registry
-* [ ] SHAP per-prediction explanations
-* [ ] Evidently-based data/model drift monitoring
-* [ ] Automated retraining workflow
-* [ ] Airflow orchestration
-* [ ] Grafana monitoring dashboard
-* [ ] Champion vs challenger model evaluation
-* [ ] CI/CD pipeline
-* [ ] Automated model validation gates
-* [ ] Model rollback strategy
-* [ ] Production monitoring and alerting
+-   [ ] MLflow Model Registry
+-   [ ] SHAP per-prediction explanations
+-   [ ] Evidently-based data/model drift monitoring
+-   [ ] Automated retraining workflow
+-   [ ] Airflow orchestration
+-   [ ] Grafana monitoring dashboard
+-   [ ] Champion vs challenger model evaluation
+-   [ ] CI/CD pipeline
+-   [ ] Automated model validation gates
+-   [ ] Model rollback strategy
+-   [ ] Production monitoring and alerting
 
----
+------------------------------------------------------------------------
 
 # 📚 Dataset
 
@@ -861,85 +903,89 @@ Kaggle competition:
 
 https://www.kaggle.com/c/home-credit-default-risk
 
-The dataset contains multiple relational tables describing loan applications and historical financial behavior.
+The dataset contains multiple relational tables describing loan
+applications and historical financial behavior.
 
----
+------------------------------------------------------------------------
 
 # 🔐 Responsible Use
 
-Credit-risk models can affect access to financial services and therefore require careful validation and governance.
+Credit-risk models can affect access to financial services and therefore
+require careful validation and governance.
 
-This project is intended as an **ML/MLOps engineering and educational implementation**.
+This project is intended as an **ML/MLOps engineering and educational
+implementation**.
 
 A real lending system would additionally require:
 
-* Regulatory compliance
-* Fairness and bias evaluation
-* Data-quality monitoring
-* Privacy controls
-* Human/business review
-* Model validation
-* Explainability and documentation
-* Appropriate approval policies
-* Monitoring for model/data drift
+-   Regulatory compliance
+-   Fairness and bias evaluation
+-   Data-quality monitoring
+-   Privacy controls
+-   Human/business review
+-   Model validation
+-   Explainability and documentation
+-   Appropriate approval policies
+-   Monitoring for model/data drift
 
-The model should not be used as a standalone basis for real-world lending decisions without appropriate controls.
+The model should not be used as a standalone basis for real-world
+lending decisions without appropriate controls.
 
----
+------------------------------------------------------------------------
 
 # 🧑‍💻 What I Learned
 
 This project helped demonstrate practical experience with:
 
-* End-to-end ML pipelines
-* Large tabular datasets
-* Feature engineering
-* Imbalanced classification
-* Gradient boosting models
-* Cross-validation
-* Hyperparameter optimization
-* MLflow
-* DVC
-* FastAPI
-* Docker
-* Cloud deployment
-* Model serving
-* API design
-* ML system optimization
+-   End-to-end ML pipelines
+-   Large tabular datasets
+-   Feature engineering
+-   Imbalanced classification
+-   Gradient boosting models
+-   Cross-validation
+-   Hyperparameter optimization
+-   MLflow
+-   DVC
+-   FastAPI
+-   Docker
+-   Cloud deployment
+-   Model serving
+-   API design
+-   ML system optimization
 
----
+------------------------------------------------------------------------
 
 # 🤝 Contributing
 
 Contributions, improvements, and suggestions are welcome.
 
-```bash
-git clone https://github.com/vaibhav07772/credit-risk-mlops.git
-cd credit-risk-mlops
+``` bash
+git clone https://github.com/Adityace05/intelligent-credit-risk-mlops.git
+cd intelligent-credit-risk-mlops
 ```
 
 Create a feature branch:
 
-```bash
+``` bash
 git checkout -b feature/your-feature
 ```
 
 Commit your changes:
 
-```bash
+``` bash
 git add .
 git commit -m "Add your feature"
 ```
 
 Push:
 
-```bash
+``` bash
 git push origin feature/your-feature
 ```
 
 Then open a Pull Request.
 
----
+------------------------------------------------------------------------
 
 # 📄 License
 
@@ -947,26 +993,25 @@ This project is licensed under the **MIT License**.
 
 See the `LICENSE` file for details.
 
----
+------------------------------------------------------------------------
 
 # 👨‍💻 Author
 
-## Vaibhav Singh
+## Aditya Santosh Khade
 
-**Aspiring AI/ML Engineer | Generative AI | Agentic AI | MLOps**
+**AI/ML Engineer \| Machine Learning \| MLOps**
 
 ### Connect
 
-* 🐙 GitHub: [@vaibhav07772](https://github.com/vaibhav07772)
-* 💼 LinkedIn: [Vaibhav Singh](https://linkedin.com/in/vaibhav-singh-9a9b9434a)
-* 🌐 Live API: [credit-risk-api-o0gj.onrender.com](https://credit-risk-api-o0gj.onrender.com)
+-   🐙 GitHub: [@Adityace05](https://github.com/Adityace05)
+-   🌐 Live API:
+    [credit-risk-api-o0gj.onrender.com](https://credit-risk-api-o0gj.onrender.com)
 
----
+------------------------------------------------------------------------
 
-<div align="center">
-
+::: {align="center"}
 ### ⭐ If you found this project useful, consider giving it a star!
 
-**Built with Python • XGBoost • LightGBM • MLflow • Optuna • FastAPI • Docker**
-
-</div>
+**Built with Python • XGBoost • LightGBM • MLflow • Optuna • FastAPI •
+Docker**
+:::
