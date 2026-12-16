@@ -1,46 +1,368 @@
-# Project Configuration
+# ============================================================
+# PROJECT CONFIGURATION
+# ============================================================
+
 project:
   name: "Credit Risk MLOps"
-  version: "1.0.0"
+  version: "2.0.0"
+  description: "End-to-end credit risk prediction and MLOps pipeline"
   seed: 42
+  environment: "development"
 
-# Paths
+# ============================================================
+# DIRECTORY CONFIGURATION
+# ============================================================
+
 paths:
   data:
     raw: "data/raw"
     interim: "data/interim"
     processed: "data/processed"
     features: "data/features"
+
   models: "models"
   reports: "reports"
   mlruns: "mlruns"
   logs: "logs"
 
-# Data files
+  artifacts:
+    oof: "reports/oof"
+    plots: "reports/plots"
+    metrics: "reports/metrics"
+
+# ============================================================
+# DATA CONFIGURATION
+# ============================================================
+
 data:
   train_file: "application_train.csv"
   test_file: "application_test.csv"
+
   target_column: "TARGET"
   id_column: "SK_ID_CURR"
-  
-  # Supporting tables
+
+  file_format: "csv"
+
   supplementary:
     bureau: "bureau.csv"
     bureau_balance: "bureau_balance.csv"
+
     previous_application: "previous_application.csv"
+
     pos_cash_balance: "POS_CASH_balance.csv"
+
     installments_payments: "installments_payments.csv"
+
     credit_card_balance: "credit_card_balance.csv"
 
-# EDA settings
-eda:
-  sample_size: 100000        # For faster plotting
-  max_categories: 20         # Max categorical values to plot
-  top_n_features: 15         # Top N features to analyze
+# ============================================================
+# DATA VALIDATION
+# ============================================================
 
-# ML settings (Phase 2+)
+data_validation:
+  check_missing_values: true
+  check_duplicates: true
+  check_target_distribution: true
+
+  check_infinite_values: true
+
+  handle_duplicates: true
+
+  missing_value_threshold: 0.95
+
+  target_classes:
+    - 0
+    - 1
+
+# ============================================================
+# EXPLORATORY DATA ANALYSIS
+# ============================================================
+
+eda:
+  sample_size: 100000
+
+  max_categories: 20
+
+  top_n_features: 15
+
+  correlation_threshold: 0.80
+
+  generate_plots: true
+
+  save_reports: true
+
+# ============================================================
+# FEATURE ENGINEERING
+# ============================================================
+
+feature_engineering:
+  enabled: true
+
+  create_application_features: true
+
+  create_bureau_features: true
+
+  create_previous_application_features: true
+
+  create_installment_features: true
+
+  create_credit_card_features: true
+
+  create_pos_cash_features: true
+
+  create_aggregate_features: true
+
+  create_interaction_features: true
+
+  categorical_encoding: "native"
+
+  missing_category_token: "__MISSING__"
+
+  handle_infinite_values: true
+
+  preserve_id_column: true
+
+# ============================================================
+# DATA SPLITTING
+# ============================================================
+
 training:
-  test_size: 0.2
-  val_size: 0.1
+  random_state: 42
+
+  test_size: 0.20
+
+  validation_size: 0.10
+
   stratify: true
+
+  shuffle: true
+
   cv_folds: 5
+
+  cv_strategy: "StratifiedKFold"
+
+# ============================================================
+# MODEL CONFIGURATION
+# ============================================================
+
+models:
+  enabled:
+    - "LightGBM"
+    - "XGBoost"
+    - "CatBoost"
+
+  selection_metric: "roc_auc"
+
+  maximize_metric: true
+
+  save_best_model: true
+
+  save_model_metadata: true
+
+  model_format: "joblib"
+
+# ============================================================
+# LIGHTGBM
+# ============================================================
+
+lightgbm:
+  enabled: true
+
+  boosting_type: "gbdt"
+
+  objective: "binary"
+
+  metric: "auc"
+
+  random_state: 42
+
+  n_estimators: 2000
+
+  learning_rate: 0.03
+
+  num_leaves: 31
+
+  max_depth: -1
+
+  early_stopping_rounds: 50
+
+# ============================================================
+# XGBOOST
+# ============================================================
+
+xgboost:
+  enabled: true
+
+  objective: "binary:logistic"
+
+  eval_metric: "auc"
+
+  random_state: 42
+
+  n_estimators: 2000
+
+  learning_rate: 0.03
+
+  max_depth: 6
+
+  subsample: 0.8
+
+  colsample_bytree: 0.8
+
+  enable_categorical: true
+
+  early_stopping_rounds: 50
+
+# ============================================================
+# CATBOOST
+# ============================================================
+
+catboost:
+  enabled: true
+
+  loss_function: "Logloss"
+
+  eval_metric: "AUC"
+
+  random_seed: 42
+
+  iterations: 2000
+
+  learning_rate: 0.03
+
+  depth: 6
+
+  auto_class_weights: "Balanced"
+
+  early_stopping_rounds: 50
+
+# ============================================================
+# HYPERPARAMETER OPTIMIZATION
+# ============================================================
+
+optuna:
+  enabled: true
+
+  n_trials: 50
+
+  direction: "maximize"
+
+  metric: "roc_auc"
+
+  sampler: "TPESampler"
+
+  pruner: "MedianPruner"
+
+# ============================================================
+# CLASS IMBALANCE
+# ============================================================
+
+imbalance:
+  enabled: false
+
+  method: "class_weight"
+
+  sampling_strategy: "auto"
+
+# ============================================================
+# EXPERIMENT TRACKING
+# ============================================================
+
+mlflow:
+  enabled: true
+
+  tracking_uri: "mlruns"
+
+  experiment_name: "Credit Risk Prediction"
+
+  log_parameters: true
+
+  log_metrics: true
+
+  log_models: true
+
+  log_artifacts: true
+
+# ============================================================
+# MODEL EVALUATION
+# ============================================================
+
+evaluation:
+  metrics:
+    - "roc_auc"
+    - "average_precision"
+    - "precision"
+    - "recall"
+    - "f1"
+    - "ks"
+    - "log_loss"
+
+  generate_confusion_matrix: true
+
+  generate_roc_curve: true
+
+  generate_precision_recall_curve: true
+
+  generate_feature_importance: true
+
+  generate_shap_analysis: true
+
+# ============================================================
+# MODEL EXPLAINABILITY
+# ============================================================
+
+explainability:
+  enabled: true
+
+  method: "SHAP"
+
+  max_display: 20
+
+  sample_size: 1000
+
+# ============================================================
+# MODEL SERVING
+# ============================================================
+
+serving:
+  host: "0.0.0.0"
+
+  port: 8000
+
+  threshold: 0.25
+
+  log_level: "INFO"
+
+  metadata_file: "models/feature_metadata.json"
+
+  model_info_file: "models/best_model_info.json"
+
+  enable_health_check: true
+
+  enable_readiness_check: true
+
+# ============================================================
+# LOGGING
+# ============================================================
+
+logging:
+  level: "INFO"
+
+  format: "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+
+  save_to_file: true
+
+  filename: "logs/pipeline.log"
+
+# ============================================================
+# REPRODUCIBILITY
+# ============================================================
+
+reproducibility:
+  set_random_seeds: true
+
+  deterministic: true
+
+  save_feature_schema: true
+
+  save_training_metadata: true

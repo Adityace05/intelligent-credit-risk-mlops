@@ -1,195 +1,712 @@
-"""Data validation for Home Credit dataset"""
-import pandas as pd
+"""
+Data validation module for the Home Credit Default Risk dataset.
+
+Validates:
+    - Dataset structure
+    - Target distribution
+    - Missing values
+    - Data types
+    - Duplicate records
+    - Applicant IDs
+    - Infinite numeric values
+    - Duplicate column names
+
+Produces a structured validation report and supports
+programmatic validation through run_all().
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
 import numpy as np
-from typing import Dict, List, Tuple
+import pandas as pd
+
 from rich.console import Console
 from rich.table import Table
+
 from src.data.load import load_train, load_config
+
+# ---------------------------------------------------------
+# Logging
+# ---------------------------------------------------------
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+
+logger = logging.getLogger(__name__)
 
 console = Console()
 
 
+# ---------------------------------------------------------
+# Data Validator
+# ---------------------------------------------------------
+
+
 class DataValidator:
-    """Validate data quality and integrity"""
-    
-    def __init__(self, df: pd.DataFrame, target_col: str = "TARGET"):
+    """
+    Validate data quality and structural integrity.
+
+    Parameters
+    ----------
+    df:
+        Input DataFrame.
+
+    target_col:
+        Binary target column.
+
+    id_col:
+        Unique applicant identifier.
+
+    missing_warning_threshold:
+        Missing percentage above which a warning is generated.
+
+    missing_error_threshold:
+        Missing percentage above which an error is generated.
+        Defaults to None because high missingness is common in
+        the Home Credit dataset.
+    """
+
+    def __init__(
+        self,
+        df: pd.DataFrame,
+        target_col: str = "TARGET",
+        id_col: str = "SK_ID_CURR",
+        missing_warning_threshold: float = 0.30,
+        missing_error_threshold: float | None = None,
+    ) -> None:
+
+        if not isinstance(df, pd.DataFrame):
+            raise TypeError("Input data must be a pandas DataFrame.")
+
         self.df = df
+
         self.target_col = target_col
-        self.errors = []
-        self.warnings = []
-    
-    def check_shape(self) -> Dict:
-        """Basic shape info"""
-        return {
-            "rows": len(self.df),
-            "columns": len(self.df.columns),
-            "memory_mb": self.df.memory_usage(deep=True).sum() / 1024**2,
+
+        self.id_col = id_col
+
+        self.missing_warning_threshold = float(missing_warning_threshold)
+
+        self.missing_error_threshold = (
+            float(missing_error_threshold)
+            if missing_error_threshold is not None
+            else None
+        )
+
+        if not 0 <= self.missing_warning_threshold <= 1:
+            raise ValueError("missing_warning_threshold must be between 0 and 1.")
+
+        if (
+            self.missing_error_threshold is not None
+            and not 0 <= self.missing_error_threshold <= 1
+        ):
+            raise ValueError("missing_error_threshold must be between 0 and 1.")
+
+        self.errors: list[str] = []
+
+        self.warnings: list[str] = []
+
+    # -----------------------------------------------------
+    # Helpers
+    # -----------------------------------------------------
+
+    def _add_error(self, message: str) -> None:
+        self.errors.append(message)
+
+        logger.error(message)
+
+    def _add_warning(self, message: str) -> None:
+        self.warnings.append(message)
+
+        logger.warning(message)
+
+    # -----------------------------------------------------
+    # Shape Validation
+    # -----------------------------------------------------
+
+    def check_shape(self) -> dict[str, Any]:
+        """Return dataset dimensions and memory usage."""
+
+        rows, columns = self.df.shape
+
+        memory_bytes = int(self.df.memory_usage(deep=True).sum())
+
+        result = {
+            "rows": int(rows),
+            "columns": int(columns),
+            "memory_bytes": memory_bytes,
+            "memory_mb": float(memory_bytes / (1024**2)),
+            "is_empty": bool(self.df.empty),
         }
-    
-    def check_target(self) -> Dict:
-        """Target column validation"""
+
+        if self.df.empty:
+            self._add_error("Dataset is empty.")
+
+        if columns == 0:
+            self._add_error("Dataset contains no columns.")
+
+        return result
+
+    # -----------------------------------------------------
+    # Column Validation
+    # -----------------------------------------------------
+
+    def check_columns(self) -> dict[str, Any]:
+        """Validate column names and duplicates."""
+
+        duplicate_columns = self.df.columns[self.df.columns.duplicated()].tolist()
+
+        if duplicate_columns:
+            self._add_error(f"Duplicate column names found: {duplicate_columns}")
+
+        empty_column_names = [
+            str(column) for column in self.df.columns if not str(column).strip()
+        ]
+
+        if empty_column_names:
+            self._add_error("Dataset contains empty column names.")
+
+        return {
+            "total_columns": int(len(self.df.columns)),
+            "duplicate_columns": duplicate_columns,
+            "empty_column_names": empty_column_names,
+            "column_names": self.df.columns.astype(str).tolist(),
+        }
+
+    # -----------------------------------------------------
+    # Target Validation
+    # -----------------------------------------------------
+
+    def check_target(self) -> dict[str, Any]:
+        """Validate target column and class distribution."""
+
         if self.target_col not in self.df.columns:
-            self.errors.append(f"❌ Target column '{self.target_col}' missing")
+
+            self._add_error(f"Target column '{self.target_col}' is missing.")
+
             return {}
-        
+
+        if self.df.empty:
+            return {}
+
         target = self.df[self.target_col]
-        n_zeros = (target == 0).sum()
-        n_ones = (target == 1).sum()
-        n_nulls = target.isnull().sum()
-        default_rate = target.mean()
-        
-        if n_nulls > 0:
-            self.errors.append(f"❌ Target has {n_nulls} nulls")
-        
-        if not set(target.dropna().unique()).issubset({0, 1}):
-            self.errors.append(f"❌ Target has values other than 0/1")
-        
-        if default_rate > 0.5:
-            self.warnings.append(f"⚠️ Very high default rate: {default_rate:.2%}")
-        
-        return {
-            "n_default": int(n_ones),
-            "n_repaid": int(n_zeros),
-            "n_null": int(n_nulls),
-            "default_rate": float(default_rate),
-            "imbalance_ratio": float(n_zeros / n_ones) if n_ones > 0 else 0,
-        }
-    
-    def check_missing(self, threshold_warn: float = 0.3, threshold_error: float = 0.8) -> Dict:
-        """Missing values analysis"""
-        missing = self.df.isnull().sum()
-        missing_pct = missing / len(self.df)
-        
-        high_missing = missing_pct[missing_pct > threshold_error].to_dict()
-        medium_missing = missing_pct[
-            (missing_pct > threshold_warn) & (missing_pct <= threshold_error)
-        ].to_dict()
-        
-        # Important: don't error on high missing — Home Credit has many such columns
-        if len(high_missing) > 0:
-            self.warnings.append(
-                f"⚠️ {len(high_missing)} columns have >80% missing"
+
+        null_count = int(target.isna().sum())
+
+        if null_count > 0:
+            self._add_error(f"Target contains {null_count:,} missing values.")
+
+        valid_target = target.dropna()
+
+        invalid_values = [
+            value for value in valid_target.unique() if value not in (0, 1)
+        ]
+
+        if invalid_values:
+            self._add_error(
+                f"Target contains values other than 0 and 1: " f"{invalid_values[:10]}"
             )
-        
+
+        n_defaults = int((target == 1).sum())
+
+        n_repaid = int((target == 0).sum())
+
+        valid_count = n_defaults + n_repaid
+
+        default_rate = n_defaults / valid_count if valid_count > 0 else None
+
+        imbalance_ratio = n_repaid / n_defaults if n_defaults > 0 else None
+
+        if valid_count == 0:
+            self._add_error("Target contains no valid binary observations.")
+
+        elif n_defaults == 0 or n_repaid == 0:
+            self._add_warning("Target contains only one class.")
+
+        elif default_rate is not None and default_rate > 0.5:
+            self._add_warning(f"High default rate detected: {default_rate:.2%}")
+
         return {
-            "total_columns": len(self.df.columns),
-            "columns_with_missing": int((missing_pct > 0).sum()),
-            "columns_above_30pct": len(medium_missing),
-            "columns_above_80pct": len(high_missing),
-            "top_missing": dict(
-                sorted(missing_pct[missing_pct > 0].nlargest(10).items(), 
-                       key=lambda x: -x[1])
+            "target_column": self.target_col,
+            "n_default": n_defaults,
+            "n_repaid": n_repaid,
+            "n_null": null_count,
+            "valid_samples": valid_count,
+            "default_rate": (float(default_rate) if default_rate is not None else None),
+            "repaid_rate": (float(n_repaid / valid_count) if valid_count > 0 else None),
+            "imbalance_ratio": (
+                float(imbalance_ratio) if imbalance_ratio is not None else None
             ),
+            "unique_values": [
+                value.item() if isinstance(value, np.generic) else value
+                for value in target.dropna().unique()
+            ],
         }
-    
-    def check_dtypes(self) -> Dict:
-        """Column dtype distribution"""
-        dtypes = self.df.dtypes.value_counts().to_dict()
+
+    # -----------------------------------------------------
+    # Missing Values
+    # -----------------------------------------------------
+
+    def check_missing(
+        self,
+        threshold_warn: float | None = None,
+        threshold_error: float | None = None,
+    ) -> dict[str, Any]:
+        """Analyze missing values across columns."""
+
+        if threshold_warn is None:
+            threshold_warn = self.missing_warning_threshold
+
+        if threshold_error is None:
+            threshold_error = self.missing_error_threshold
+
+        if not 0 <= threshold_warn <= 1:
+            raise ValueError("threshold_warn must be between 0 and 1.")
+
+        if threshold_error is not None and not 0 <= threshold_error <= 1:
+            raise ValueError("threshold_error must be between 0 and 1.")
+
+        if threshold_error is not None and threshold_error < threshold_warn:
+            raise ValueError(
+                "threshold_error must be greater than or equal to threshold_warn."
+            )
+
+        if self.df.empty:
+
+            return {
+                "total_columns": int(len(self.df.columns)),
+                "columns_with_missing": 0,
+                "columns_above_warning_threshold": 0,
+                "columns_above_error_threshold": 0,
+                "total_missing_values": 0,
+                "missing_percentage": 0.0,
+                "top_missing": {},
+            }
+
+        missing_counts = self.df.isna().sum()
+
+        missing_percentages = missing_counts / len(self.df)
+
+        columns_with_missing = missing_percentages[missing_percentages > 0]
+
+        warning_columns = missing_percentages[missing_percentages > threshold_warn]
+
+        error_columns = (
+            missing_percentages[missing_percentages > threshold_error]
+            if threshold_error is not None
+            else pd.Series(dtype=float)
+        )
+
+        if len(warning_columns) > 0:
+
+            self._add_warning(
+                f"{len(warning_columns)} columns exceed "
+                f"{threshold_warn:.0%} missing values."
+            )
+
+        if len(error_columns) > 0:
+
+            self._add_error(
+                f"{len(error_columns)} columns exceed "
+                f"{threshold_error:.0%} missing values."
+            )
+
+        top_missing = (
+            missing_percentages[missing_percentages > 0]
+            .sort_values(ascending=False)
+            .head(15)
+        )
+
         return {
-            "numeric": int(sum(v for k, v in dtypes.items() if "int" in str(k) or "float" in str(k))),
-            "categorical": int(sum(v for k, v in dtypes.items() if "category" in str(k) or "object" in str(k))),
-            "other": int(sum(v for k, v in dtypes.items() if not any(x in str(k) for x in ["int", "float", "category", "object"]))),
+            "total_columns": int(len(self.df.columns)),
+            "columns_with_missing": int(len(columns_with_missing)),
+            "columns_above_warning_threshold": int(len(warning_columns)),
+            "columns_above_error_threshold": int(len(error_columns)),
+            "total_missing_values": int(missing_counts.sum()),
+            "missing_percentage": float(
+                missing_counts.sum() / (len(self.df) * len(self.df.columns))
+                if len(self.df.columns) > 0
+                else 0.0
+            ),
+            "top_missing": {
+                str(column): float(value) for column, value in top_missing.items()
+            },
         }
-    
-    def check_duplicates(self) -> Dict:
-        """Duplicate rows check"""
-        dup_count = self.df.duplicated().sum()
-        if dup_count > 0:
-            self.warnings.append(f"⚠️ {dup_count} duplicate rows found")
-        return {"n_duplicates": int(dup_count)}
-    
-    def check_id_column(self, id_col: str = "SK_ID_CURR") -> Dict:
-        """ID column should be unique"""
+
+    # -----------------------------------------------------
+    # Data Type Validation
+    # -----------------------------------------------------
+
+    def check_dtypes(self) -> dict[str, Any]:
+        """Analyze numeric, categorical and other data types."""
+
+        dtype_counts = self.df.dtypes.astype(str).value_counts()
+
+        numeric_columns = self.df.select_dtypes(include=[np.number]).columns.tolist()
+
+        categorical_columns = self.df.select_dtypes(
+            include=["object", "category", "string"]
+        ).columns.tolist()
+
+        boolean_columns = self.df.select_dtypes(include=["bool"]).columns.tolist()
+
+        numeric_columns = [col for col in numeric_columns if col not in boolean_columns]
+
+        other_columns = [
+            col
+            for col in self.df.columns
+            if col not in (numeric_columns + categorical_columns + boolean_columns)
+        ]
+
+        return {
+            "numeric": len(numeric_columns),
+            "categorical": len(categorical_columns),
+            "boolean": len(boolean_columns),
+            "other": len(other_columns),
+            "dtype_distribution": {
+                str(dtype): int(count) for dtype, count in dtype_counts.items()
+            },
+            "numeric_columns": numeric_columns,
+            "categorical_columns": categorical_columns,
+            "other_columns": other_columns,
+        }
+
+    # -----------------------------------------------------
+    # Duplicate Validation
+    # -----------------------------------------------------
+
+    def check_duplicates(self) -> dict[str, Any]:
+        """Identify duplicate records."""
+
+        duplicate_count = int(self.df.duplicated().sum())
+
+        duplicate_percentage = (
+            duplicate_count / len(self.df) if len(self.df) > 0 else 0.0
+        )
+
+        if duplicate_count > 0:
+
+            self._add_warning(f"{duplicate_count:,} duplicate rows found.")
+
+        return {
+            "n_duplicates": duplicate_count,
+            "duplicate_percentage": float(duplicate_percentage),
+        }
+
+    # -----------------------------------------------------
+    # ID Validation
+    # -----------------------------------------------------
+
+    def check_id_column(
+        self,
+        id_col: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate applicant ID integrity."""
+
+        if id_col is None:
+            id_col = self.id_col
+
         if id_col not in self.df.columns:
-            self.errors.append(f"❌ ID column '{id_col}' missing")
+
+            self._add_error(f"ID column '{id_col}' is missing.")
+
             return {}
-        
-        n_unique = self.df[id_col].nunique()
-        n_rows = len(self.df)
-        
-        if n_unique != n_rows:
-            self.errors.append(f"❌ ID column has {n_rows - n_unique} duplicates")
-        
+
+        id_series = self.df[id_col]
+
+        null_count = int(id_series.isna().sum())
+
+        unique_count = int(id_series.nunique(dropna=True))
+
+        row_count = len(self.df)
+
+        duplicate_count = row_count - null_count - unique_count
+
+        if null_count > 0:
+
+            self._add_error(
+                f"ID column '{id_col}' contains {null_count:,} null values."
+            )
+
+        if duplicate_count > 0:
+
+            self._add_error(
+                f"ID column '{id_col}' contains "
+                f"{duplicate_count:,} duplicate non-null IDs."
+            )
+
         return {
-            "n_unique": int(n_unique),
-            "n_rows": int(n_rows),
-            "unique_ratio": float(n_unique / n_rows),
+            "column": id_col,
+            "n_unique": unique_count,
+            "n_rows": int(row_count),
+            "n_null": null_count,
+            "n_duplicates": int(duplicate_count),
+            "unique_ratio": float(unique_count / row_count if row_count > 0 else 0.0),
         }
-    
-    def run_all(self) -> Dict:
-        """Run all checks"""
-        console.print("\n[bold cyan]🔍 Running data validation...[/bold cyan]\n")
-        
+
+    # -----------------------------------------------------
+    # Infinite Values
+    # -----------------------------------------------------
+
+    def check_infinite_values(self) -> dict[str, Any]:
+        """Check numeric columns for positive or negative infinity."""
+
+        numeric_df = self.df.select_dtypes(include=[np.number])
+
+        if numeric_df.empty:
+
+            return {
+                "total_infinite_values": 0,
+                "columns_with_infinity": {},
+            }
+
+        infinite_mask = pd.DataFrame(
+            np.isinf(
+                numeric_df.to_numpy(
+                    dtype=np.float64,
+                    na_value=np.nan,
+                )
+            ),
+            index=numeric_df.index,
+            columns=numeric_df.columns,
+        )
+
+        infinite_counts = infinite_mask.sum()
+
+        columns_with_infinity = infinite_counts[infinite_counts > 0]
+
+        if len(columns_with_infinity) > 0:
+
+            self._add_error(
+                f"Infinite values found in "
+                f"{len(columns_with_infinity)} numeric columns."
+            )
+
+        return {
+            "total_infinite_values": int(infinite_counts.sum()),
+            "columns_with_infinity": {
+                str(column): int(count)
+                for column, count in columns_with_infinity.items()
+            },
+        }
+
+    # -----------------------------------------------------
+    # Run All Checks
+    # -----------------------------------------------------
+
+    def run_all(self) -> dict[str, Any]:
+        """
+        Execute all validation checks.
+
+        Resets previous errors and warnings on each call.
+        """
+
+        self.errors = []
+
+        self.warnings = []
+
+        console.print("\n[bold cyan]DATA QUALITY VALIDATION[/bold cyan]\n")
+
         results = {
             "shape": self.check_shape(),
+            "columns": self.check_columns(),
             "target": self.check_target(),
             "missing": self.check_missing(),
             "dtypes": self.check_dtypes(),
             "duplicates": self.check_duplicates(),
             "id_column": self.check_id_column(),
-            "errors": self.errors,
-            "warnings": self.warnings,
+            "infinite_values": self.check_infinite_values(),
         }
-        
-        # Display
+
+        results["errors"] = self.errors.copy()
+
+        results["warnings"] = self.warnings.copy()
+
+        results["validation_passed"] = len(self.errors) == 0
+
+        results["n_errors"] = len(self.errors)
+
+        results["n_warnings"] = len(self.warnings)
+
         self._display(results)
-        
+
         return results
-    
-    def _display(self, results: Dict):
-        # Shape
-        s = results["shape"]
-        console.print(f"[bold]📊 Shape:[/bold] {s['rows']:,} rows × {s['columns']} cols ({s['memory_mb']:.1f} MB)")
-        
-        # Target
-        t = results["target"]
-        if t:
-            console.print(f"\n[bold]🎯 Target Distribution:[/bold]")
-            console.print(f"   Default (1): {t['n_default']:,}  ({t['default_rate']:.2%})")
-            console.print(f"   Repaid (0):  {t['n_repaid']:,}  ({1-t['default_rate']:.2%})")
-            console.print(f"   Imbalance:   {t['imbalance_ratio']:.1f}:1")
-        
-        # Missing
-        m = results["missing"]
-        console.print(f"\n[bold]❓ Missing Values:[/bold]")
-        console.print(f"   Columns with missing: {m['columns_with_missing']}/{m['total_columns']}")
-        console.print(f"   Columns >30% missing: {m['columns_above_30pct']}")
-        console.print(f"   Columns >80% missing: {m['columns_above_80pct']}")
-        
-        # Dtypes
-        d = results["dtypes"]
-        console.print(f"\n[bold]🔢 Dtypes:[/bold] numeric={d['numeric']}, categorical={d['categorical']}")
-        
+
+    # -----------------------------------------------------
+    # Display Report
+    # -----------------------------------------------------
+
+    def _display(
+        self,
+        results: dict[str, Any],
+    ) -> None:
+        """Display a structured validation report."""
+
+        console.print("\n[bold]DATASET OVERVIEW[/bold]")
+
+        shape = results["shape"]
+
+        console.print(
+            f"Rows: {shape['rows']:,} | "
+            f"Columns: {shape['columns']:,} | "
+            f"Memory: {shape['memory_mb']:.2f} MB"
+        )
+
+        # Target distribution
+        target = results["target"]
+
+        if target:
+
+            table = Table(title="Target Distribution")
+
+            table.add_column("Metric")
+
+            table.add_column("Value", justify="right")
+
+            table.add_row(
+                "Defaults (1)",
+                f"{target['n_default']:,}",
+            )
+
+            table.add_row(
+                "Repaid (0)",
+                f"{target['n_repaid']:,}",
+            )
+
+            table.add_row(
+                "Missing",
+                f"{target['n_null']:,}",
+            )
+
+            table.add_row(
+                "Default Rate",
+                (
+                    f"{target['default_rate']:.2%}"
+                    if target["default_rate"] is not None
+                    else "N/A"
+                ),
+            )
+
+            console.print(table)
+
+        # Missing values
+        missing = results["missing"]
+
+        console.print("\n[bold]MISSING VALUES[/bold]")
+
+        console.print(
+            f"Columns with missing values: " f"{missing['columns_with_missing']}"
+        )
+
+        console.print(f"Total missing values: " f"{missing['total_missing_values']:,}")
+
+        console.print(
+            f"Columns above warning threshold: "
+            f"{missing['columns_above_warning_threshold']}"
+        )
+
+        # Data types
+        dtypes = results["dtypes"]
+
+        console.print("\n[bold]DATA TYPES[/bold]")
+
+        console.print(
+            f"Numeric: {dtypes['numeric']} | "
+            f"Categorical: {dtypes['categorical']} | "
+            f"Boolean: {dtypes['boolean']} | "
+            f"Other: {dtypes['other']}"
+        )
+
         # Duplicates
-        dup = results["duplicates"]
-        console.print(f"\n[bold]👥 Duplicates:[/bold] {dup['n_duplicates']}")
-        
-        # ID
-        idc = results["id_column"]
-        if idc:
-            console.print(f"[bold]🆔 ID Column:[/bold] {idc['n_unique']:,} unique (ratio: {idc['unique_ratio']:.4f})")
-        
-        # Errors/Warnings
+        duplicates = results["duplicates"]
+
+        console.print("\n[bold]DUPLICATE RECORDS[/bold]")
+
+        console.print(f"Duplicate rows: {duplicates['n_duplicates']:,}")
+
+        # IDs
+        id_info = results["id_column"]
+
+        if id_info:
+
+            console.print("\n[bold]APPLICANT ID[/bold]")
+
+            console.print(
+                f"Unique IDs: {id_info['n_unique']:,} / " f"{id_info['n_rows']:,}"
+            )
+
+        # Infinite values
+        infinity = results["infinite_values"]
+
+        console.print("\n[bold]INFINITE VALUES[/bold]")
+
+        console.print(
+            f"Total infinite values: " f"{infinity['total_infinite_values']:,}"
+        )
+
+        # Errors
         if results["errors"]:
-            console.print(f"\n[bold red]❌ Errors:[/bold red]")
-            for e in results["errors"]:
-                console.print(f"   {e}")
-        
+
+            console.print("\n[bold red]VALIDATION ERRORS[/bold red]")
+
+            for error in results["errors"]:
+
+                console.print(f"[red] - {error}[/red]")
+
+        # Warnings
         if results["warnings"]:
-            console.print(f"\n[bold yellow]⚠️ Warnings:[/bold yellow]")
-            for w in results["warnings"]:
-                console.print(f"   {w}")
-        
+
+            console.print("\n[bold yellow]VALIDATION WARNINGS[/bold yellow]")
+
+            for warning in results["warnings"]:
+
+                console.print(f"[yellow] - {warning}[/yellow]")
+
         # Final status
         console.print()
-        if results["errors"]:
-            console.print("[bold red]❌ VALIDATION FAILED[/bold red]")
+
+        if results["validation_passed"]:
+
+            console.print("[bold green]VALIDATION PASSED[/bold green]")
+
         else:
-            console.print("[bold green]✅ VALIDATION PASSED[/bold green]")
+
+            console.print("[bold red]VALIDATION FAILED[/bold red]")
+
+        console.print()
+
+
+# ---------------------------------------------------------
+# CLI Entry Point
+# ---------------------------------------------------------
+
+
+def main() -> None:
+    """Run dataset validation from the command line."""
+
+    config = load_config()
+
+    df = load_train(config)
+
+    target_column = config["data"]["target_column"]
+
+    id_column = config["data"]["id_column"]
+
+    validator = DataValidator(
+        df=df,
+        target_col=target_column,
+        id_col=id_column,
+    )
+
+    results = validator.run_all()
+
+    if not results["validation_passed"]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
-    config = load_config()
-    df = load_train(config)
-    validator = DataValidator(df, target_col=config["data"]["target_column"])
-    results = validator.run_all()
+    main()

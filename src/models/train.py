@@ -1,5 +1,5 @@
 """
-Multi-model training pipeline for the Credit Risk MLOps project.
+Multi-model training pipeline for Credit Risk MLOps.
 
 Models:
     1. LightGBM
@@ -8,13 +8,13 @@ Models:
 
 Features:
     - Stratified K-Fold cross-validation
+    - Consistent categorical preprocessing
     - Out-of-fold predictions
     - MLflow experiment tracking
     - Model evaluation and comparison
-    - Best fold model persistence
-    - OOF prediction persistence
-    - Training metadata persistence
-    - Categorical feature handling
+    - Best-fold model persistence
+    - Feature metadata and category vocabulary persistence
+    - Training reports
 """
 
 from __future__ import annotations
@@ -30,6 +30,8 @@ from typing import Any
 import joblib
 import mlflow
 import mlflow.sklearn
+import mlflow.catboost
+
 import numpy as np
 import pandas as pd
 
@@ -46,9 +48,9 @@ from src.models.utils import (
     compare_metrics,
 )
 
-# ---------------------------------------------------------
-# Logging Configuration
-# ---------------------------------------------------------
+# =========================================================
+# LOGGING
+# =========================================================
 
 logging.basicConfig(
     level=logging.INFO,
@@ -57,15 +59,12 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 
-warnings.filterwarnings(
-    "ignore",
-    category=FutureWarning,
-)
+warnings.filterwarnings("ignore", category=FutureWarning)
 
 
-# ---------------------------------------------------------
-# Project Configuration
-# ---------------------------------------------------------
+# =========================================================
+# PROJECT CONFIGURATION
+# =========================================================
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -89,35 +88,34 @@ DEFAULT_N_FOLDS = 5
 
 MLFLOW_EXPERIMENT = "credit-risk-default"
 
+MISSING_CATEGORY = "__MISSING__"
 
-# ---------------------------------------------------------
-# Utility Functions
-# ---------------------------------------------------------
+
+# =========================================================
+# DIRECTORY MANAGEMENT
+# =========================================================
 
 
 def ensure_directories() -> None:
     """Create required output directories."""
 
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
-
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-
     OOF_DIR.mkdir(parents=True, exist_ok=True)
 
 
+# =========================================================
+# SERIALIZATION
+# =========================================================
+
+
 def make_json_serializable(value: Any) -> Any:
-    """
-    Convert NumPy and other non-standard objects into
-    JSON-compatible Python objects.
-    """
+    """Convert NumPy and other values into JSON-compatible objects."""
 
     if isinstance(value, dict):
         return {str(key): make_json_serializable(val) for key, val in value.items()}
 
-    if isinstance(value, list):
-        return [make_json_serializable(item) for item in value]
-
-    if isinstance(value, tuple):
+    if isinstance(value, (list, tuple)):
         return [make_json_serializable(item) for item in value]
 
     if isinstance(value, np.ndarray):
@@ -129,7 +127,6 @@ def make_json_serializable(value: Any) -> Any:
     if isinstance(value, np.floating):
         if not np.isfinite(value):
             return None
-
         return float(value)
 
     if isinstance(value, np.bool_):
@@ -138,7 +135,6 @@ def make_json_serializable(value: Any) -> Any:
     if isinstance(value, float):
         if not np.isfinite(value):
             return None
-
         return value
 
     if isinstance(value, Path):
@@ -147,69 +143,56 @@ def make_json_serializable(value: Any) -> Any:
     return value
 
 
+def save_json(data: dict | list, path: Path) -> None:
+    """Save JSON safely."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(path, "w", encoding="utf-8") as file:
+        json.dump(
+            make_json_serializable(data),
+            file,
+            indent=4,
+            allow_nan=False,
+        )
+
+
+# =========================================================
+# MLFLOW
+# =========================================================
+
+
 def log_available_metrics(
     metrics: dict[str, Any],
     prefix: str = "",
 ) -> None:
-    """
-    Log only valid numerical metrics to MLflow.
-
-    None and non-finite values are skipped.
-    """
+    """Log valid numerical metrics to MLflow."""
 
     for metric_name, value in metrics.items():
 
-        if isinstance(value, (int, float, np.integer, np.floating)):
+        if isinstance(
+            value,
+            (int, float, np.integer, np.floating),
+        ):
 
             numeric_value = float(value)
 
             if np.isfinite(numeric_value):
-
                 mlflow.log_metric(
                     f"{prefix}{metric_name}",
                     numeric_value,
                 )
 
 
-def get_positive_class_probabilities(model, X: pd.DataFrame) -> np.ndarray:
-    """
-    Return probabilities corresponding to class 1.
-
-    Avoids assuming that class 1 is always at index 1.
-    """
-
-    probabilities = model.predict_proba(X)
-
-    classes = np.asarray(model.classes_)
-
-    positive_indices = np.where(classes == 1)[0]
-
-    if len(positive_indices) != 1:
-        raise ValueError(
-            "The trained model does not contain exactly one positive class (1)."
-        )
-
-    positive_index = int(positive_indices[0])
-
-    predictions = probabilities[:, positive_index]
-
-    if not np.all(np.isfinite(predictions)):
-        raise ValueError("Model generated invalid prediction probabilities.")
-
-    return predictions.astype(np.float64)
-
-
-# ---------------------------------------------------------
-# Data Loading
-# ---------------------------------------------------------
+# =========================================================
+# DATA LOADING
+# =========================================================
 
 
 def load_features(
     path: str | Path = FEATURES_PATH,
 ) -> pd.DataFrame:
-    """
-    Load engineered training features.
-    """
+    """Load engineered training features."""
 
     path = Path(path)
 
@@ -219,50 +202,50 @@ def load_features(
     if not path.exists():
         raise FileNotFoundError(f"Training feature file not found: {path}")
 
-    logger.info("Loading training features from %s", path)
+    logger.info("Loading features from %s", path)
 
     df = pd.read_parquet(path)
 
     if df.empty:
-        raise ValueError("Training feature dataset is empty.")
+        raise ValueError("Training dataset is empty.")
 
-    logger.info("Loaded dataset with shape: %s", df.shape)
+    logger.info("Dataset shape: %s", df.shape)
 
     return df
+
+
+# =========================================================
+# DATA VALIDATION
+# =========================================================
 
 
 def validate_dataset(
     df: pd.DataFrame,
     target_col: str = TARGET_COLUMN,
 ) -> None:
-    """
-    Validate the training dataset before model fitting.
-    """
+    """Validate the training dataset."""
 
     if not isinstance(df, pd.DataFrame):
         raise TypeError("Expected a pandas DataFrame.")
 
     if df.empty:
-        raise ValueError("Training dataset cannot be empty.")
-
-    if target_col not in df.columns:
-        raise ValueError(f"Target column '{target_col}' is missing.")
+        raise ValueError("Dataset cannot be empty.")
 
     if df.columns.duplicated().any():
         duplicates = df.columns[df.columns.duplicated()].tolist()
 
-        raise ValueError(f"Duplicate feature columns detected: {duplicates}")
+        raise ValueError(f"Duplicate columns detected: {duplicates}")
+
+    if target_col not in df.columns:
+        raise ValueError(f"Target column '{target_col}' is missing.")
 
     if df[target_col].isna().any():
         raise ValueError("Target column contains missing values.")
 
     unique_targets = set(df[target_col].unique())
 
-    if not unique_targets.issubset({0, 1}):
-        raise ValueError(f"Target must contain only 0 and 1. Found: {unique_targets}")
-
-    if len(unique_targets) != 2:
-        raise ValueError("Training data must contain both target classes.")
+    if unique_targets != {0, 1}:
+        raise ValueError(f"Target must contain both 0 and 1. Found: {unique_targets}")
 
     if ID_COLUMN in df.columns:
 
@@ -278,6 +261,124 @@ def validate_dataset(
     )
 
 
+# =========================================================
+# CATEGORICAL FEATURE HANDLING
+# =========================================================
+
+
+def get_categorical_columns(
+    X: pd.DataFrame,
+) -> list[str]:
+    """Identify categorical and string columns."""
+
+    return X.select_dtypes(include=["object", "category", "string"]).columns.tolist()
+
+
+def normalize_categorical_features(
+    X: pd.DataFrame,
+    categories: dict[str, list[str]] | None = None,
+) -> tuple[pd.DataFrame, dict[str, list[str]]]:
+    """
+    Convert categorical columns into pandas categorical dtype.
+
+    A consistent category vocabulary is used across all folds.
+
+    This is important for XGBoost native categorical support.
+    """
+
+    X = X.copy()
+
+    categorical_columns = get_categorical_columns(X)
+
+    if categories is None:
+        categories = {}
+
+        for column in categorical_columns:
+
+            values = X[column].astype("string").fillna(MISSING_CATEGORY).astype(str)
+
+            categories[column] = sorted(values.unique().tolist())
+
+    for column in categorical_columns:
+
+        if column not in categories:
+            raise ValueError(f"Category vocabulary missing for '{column}'.")
+
+        values = X[column].astype("string").fillna(MISSING_CATEGORY).astype(str)
+
+        unknown_values = set(values.unique()) - set(categories[column])
+
+        if unknown_values:
+            logger.warning(
+                "Unknown categories in %s: %s. "
+                "They will be replaced with the missing category.",
+                column,
+                list(unknown_values)[:10],
+            )
+
+            values = values.where(
+                values.isin(categories[column]),
+                MISSING_CATEGORY,
+            )
+
+        X[column] = pd.Categorical(
+            values,
+            categories=categories[column],
+        )
+
+    return X, categories
+
+
+def get_feature_defaults(
+    X: pd.DataFrame,
+    categorical_columns: list[str],
+) -> dict[str, Any]:
+    """
+    Generate default values for serving.
+
+    Numeric features:
+        Median value.
+
+    Categorical features:
+        Most frequent category.
+    """
+
+    defaults = {}
+
+    for column in X.columns:
+
+        if column in categorical_columns:
+
+            values = X[column].astype("string").dropna()
+
+            if values.empty:
+                defaults[column] = MISSING_CATEGORY
+            else:
+                mode = values.mode()
+
+                defaults[column] = (
+                    str(mode.iloc[0]) if not mode.empty else MISSING_CATEGORY
+                )
+
+        else:
+
+            values = pd.to_numeric(
+                X[column],
+                errors="coerce",
+            )
+
+            median = values.median()
+
+            defaults[column] = float(median) if pd.notna(median) else 0.0
+
+    return defaults
+
+
+# =========================================================
+# DATA PREPARATION
+# =========================================================
+
+
 def prepare_data(
     df: pd.DataFrame,
     target_col: str = TARGET_COLUMN,
@@ -285,7 +386,11 @@ def prepare_data(
     """
     Separate features and target.
 
-    Removes target and applicant ID from model features.
+    Removes:
+        - Target column
+        - Applicant ID
+
+    Normalizes categorical features using a fixed vocabulary.
     """
 
     validate_dataset(df, target_col)
@@ -300,18 +405,23 @@ def prepare_data(
     y = df[target_col].to_numpy(dtype=np.int32)
 
     if X.empty:
-        raise ValueError("No feature columns available for training.")
+        raise ValueError("No features available for training.")
+
+    if X.columns.duplicated().any():
+        raise ValueError("Duplicate feature names detected.")
 
     if X.isna().all().any():
         empty_columns = X.columns[X.isna().all()].tolist()
 
-        raise ValueError(f"Features containing only missing values: {empty_columns}")
+        raise ValueError(f"Entirely missing features: {empty_columns}")
 
-    logger.info("Feature matrix shape: %s", X.shape)
+    X, _ = normalize_categorical_features(X)
+
+    validate_features(X)
 
     logger.info(
-        "Target distribution: %s",
-        pd.Series(y).value_counts(normalize=True).to_dict(),
+        "Feature matrix shape: %s",
+        X.shape,
     )
 
     logger.info(
@@ -319,29 +429,16 @@ def prepare_data(
         len(get_categorical_columns(X)),
     )
 
+    logger.info(
+        "Target distribution: %s",
+        pd.Series(y).value_counts(normalize=True).to_dict(),
+    )
+
     return X, y
 
 
-def get_categorical_columns(
-    X: pd.DataFrame,
-) -> list[str]:
-    """
-    Identify categorical and string-based columns.
-    """
-
-    categorical_dtypes = [
-        "object",
-        "category",
-        "string",
-    ]
-
-    return X.select_dtypes(include=categorical_dtypes).columns.tolist()
-
-
 def validate_features(X: pd.DataFrame) -> None:
-    """
-    Validate model feature matrix.
-    """
+    """Validate the model feature matrix."""
 
     if X.empty:
         raise ValueError("Feature matrix is empty.")
@@ -351,23 +448,20 @@ def validate_features(X: pd.DataFrame) -> None:
 
     numeric_columns = X.select_dtypes(include=[np.number]).columns
 
-    if len(numeric_columns) > 0:
+    if len(numeric_columns):
 
-        numeric_data = X[numeric_columns]
+        numeric_values = X[numeric_columns].to_numpy(dtype=np.float64)
 
-        if np.isinf(numeric_data.to_numpy(dtype=np.float64)).any():
-            raise ValueError("Feature matrix contains infinite numeric values.")
+        if np.isinf(numeric_values).any():
+            raise ValueError("Feature matrix contains infinite values.")
 
 
-# ---------------------------------------------------------
-# LightGBM Parameters
-# ---------------------------------------------------------
+# =========================================================
+# MODEL PARAMETERS
+# =========================================================
 
 
 def get_lgbm_params() -> dict[str, Any]:
-    """
-    LightGBM configuration.
-    """
 
     return {
         "objective": "binary",
@@ -389,17 +483,7 @@ def get_lgbm_params() -> dict[str, Any]:
     }
 
 
-# ---------------------------------------------------------
-# XGBoost Parameters
-# ---------------------------------------------------------
-
-
 def get_xgb_params() -> dict[str, Any]:
-    """
-    XGBoost configuration.
-
-    Native categorical feature support is enabled.
-    """
 
     return {
         "objective": "binary:logistic",
@@ -421,15 +505,7 @@ def get_xgb_params() -> dict[str, Any]:
     }
 
 
-# ---------------------------------------------------------
-# CatBoost Parameters
-# ---------------------------------------------------------
-
-
 def get_catboost_params() -> dict[str, Any]:
-    """
-    CatBoost configuration.
-    """
 
     return {
         "iterations": 1000,
@@ -446,20 +522,18 @@ def get_catboost_params() -> dict[str, Any]:
     }
 
 
-# ---------------------------------------------------------
-# LightGBM Training
-# ---------------------------------------------------------
+# =========================================================
+# MODEL TRAINERS
+# =========================================================
 
 
 def train_lgbm(
-    X_train: pd.DataFrame,
-    y_train: np.ndarray,
-    X_val: pd.DataFrame,
-    y_val: np.ndarray,
+    X_train,
+    y_train,
+    X_val,
+    y_val,
 ):
-    """
-    Train LightGBM with early stopping.
-    """
+    """Train LightGBM with early stopping."""
 
     model = lgb.LGBMClassifier(**get_lgbm_params())
 
@@ -473,30 +547,20 @@ def train_lgbm(
                 stopping_rounds=50,
                 verbose=False,
             ),
-            lgb.log_evaluation(
-                period=200,
-            ),
+            lgb.log_evaluation(period=200),
         ],
     )
 
     return model
 
 
-# ---------------------------------------------------------
-# XGBoost Training
-# ---------------------------------------------------------
-
-
 def train_xgb(
-    X_train: pd.DataFrame,
-    y_train: np.ndarray,
-    X_val: pd.DataFrame,
-    y_val: np.ndarray,
+    X_train,
+    y_train,
+    X_val,
+    y_val,
 ):
-    """
-    Train XGBoost with native categorical support
-    and early stopping.
-    """
+    """Train XGBoost with native categorical support."""
 
     model = xgb.XGBClassifier(**get_xgb_params())
 
@@ -510,19 +574,10 @@ def train_xgb(
     return model
 
 
-# ---------------------------------------------------------
-# CatBoost Data Preparation
-# ---------------------------------------------------------
-
-
 def prepare_catboost_data(
     X: pd.DataFrame,
 ) -> tuple[pd.DataFrame, list[str]]:
-    """
-    Prepare categorical features for CatBoost.
-
-    CatBoost accepts categorical columns as strings.
-    """
+    """Convert categorical features into strings for CatBoost."""
 
     X_cb = X.copy()
 
@@ -533,27 +588,23 @@ def prepare_catboost_data(
         X_cb[column] = (
             X_cb[column]
             .astype("object")
-            .where(X_cb[column].notna(), "__MISSING__")
+            .where(
+                X_cb[column].notna(),
+                MISSING_CATEGORY,
+            )
             .astype(str)
         )
 
     return X_cb, categorical_columns
 
 
-# ---------------------------------------------------------
-# CatBoost Training
-# ---------------------------------------------------------
-
-
 def train_catboost(
-    X_train: pd.DataFrame,
-    y_train: np.ndarray,
-    X_val: pd.DataFrame,
-    y_val: np.ndarray,
+    X_train,
+    y_train,
+    X_val,
+    y_val,
 ):
-    """
-    Train CatBoost with categorical feature support.
-    """
+    """Train CatBoost with categorical feature support."""
 
     X_train_cb, categorical_columns = prepare_catboost_data(X_train)
 
@@ -564,20 +615,13 @@ def train_catboost(
     model.fit(
         X_train_cb,
         y_train,
-        eval_set=(
-            X_val_cb,
-            y_val,
-        ),
+        eval_set=(X_val_cb, y_val),
         cat_features=categorical_columns,
         use_best_model=True,
     )
 
     return model
 
-
-# ---------------------------------------------------------
-# Model Registry
-# ---------------------------------------------------------
 
 MODEL_TRAINERS = {
     "LightGBM": train_lgbm,
@@ -593,9 +637,35 @@ MODEL_PARAMETERS = {
 }
 
 
-# ---------------------------------------------------------
-# Prediction Helper
-# ---------------------------------------------------------
+# =========================================================
+# PREDICTION
+# =========================================================
+
+
+def get_positive_class_probabilities(
+    model,
+    X: pd.DataFrame,
+) -> np.ndarray:
+    """Extract probabilities for positive class 1."""
+
+    probabilities = model.predict_proba(X)
+
+    classes = np.asarray(model.classes_)
+
+    positive_indices = np.where(classes == 1)[0]
+
+    if len(positive_indices) != 1:
+        raise ValueError("Model does not contain exactly one positive class.")
+
+    predictions = probabilities[
+        :,
+        int(positive_indices[0]),
+    ]
+
+    if not np.all(np.isfinite(predictions)):
+        raise ValueError("Invalid prediction probabilities generated.")
+
+    return predictions.astype(np.float64)
 
 
 def predict_model(
@@ -603,18 +673,13 @@ def predict_model(
     X: pd.DataFrame,
     model_name: str,
 ) -> np.ndarray:
-    """
-    Generate positive-class probabilities.
-
-    Handles CatBoost categorical preprocessing.
-    """
+    """Generate positive-class probabilities."""
 
     if model_name == "CatBoost":
 
         X_pred, _ = prepare_catboost_data(X)
 
     else:
-
         X_pred = X
 
     return get_positive_class_probabilities(
@@ -623,9 +688,52 @@ def predict_model(
     )
 
 
-# ---------------------------------------------------------
-# Model Training with Stratified CV
-# ---------------------------------------------------------
+# =========================================================
+# FEATURE METADATA
+# =========================================================
+
+
+def build_feature_metadata(
+    X: pd.DataFrame,
+    categories: dict[str, list[str]],
+    model_name: str,
+    seed: int,
+) -> dict[str, Any]:
+    """
+    Build serving metadata.
+
+    Includes:
+        - Feature order
+        - Categorical columns
+        - Category vocabularies
+        - Default values
+        - Training information
+    """
+
+    categorical_columns = get_categorical_columns(X)
+
+    defaults = get_feature_defaults(
+        X,
+        categorical_columns,
+    )
+
+    return {
+        "metadata_version": "2.0",
+        "model_name": model_name,
+        "feature_columns": X.columns.tolist(),
+        "categorical_columns": categorical_columns,
+        "category_vocabularies": categories,
+        "feature_defaults": defaults,
+        "n_features": int(X.shape[1]),
+        "n_training_samples": int(X.shape[0]),
+        "random_seed": int(seed),
+        "missing_category_token": MISSING_CATEGORY,
+    }
+
+
+# =========================================================
+# CROSS-VALIDATION TRAINING
+# =========================================================
 
 
 def train_model_cv(
@@ -638,23 +746,21 @@ def train_model_cv(
     mlflow_exp: str = MLFLOW_EXPERIMENT,
 ) -> dict[str, Any]:
     """
-    Train a model using Stratified K-Fold cross-validation.
+    Train a model using Stratified K-Fold CV.
 
     Saves:
         - OOF predictions
         - Fold metrics
         - Best fold model
-        - MLflow run
+        - Feature metadata
+        - MLflow artifacts
     """
 
     if model_name not in MODEL_TRAINERS:
-        raise ValueError(
-            f"Unsupported model: {model_name}. "
-            f"Available models: {list(MODEL_TRAINERS.keys())}"
-        )
+        raise ValueError(f"Unsupported model: {model_name}")
 
     if len(X) != len(y):
-        raise ValueError("Feature matrix and target length mismatch.")
+        raise ValueError("Feature and target length mismatch.")
 
     if n_folds < 2:
         raise ValueError("n_folds must be at least 2.")
@@ -662,14 +768,14 @@ def train_model_cv(
     class_counts = np.bincount(y)
 
     if len(class_counts) < 2 or np.min(class_counts) < n_folds:
-        raise ValueError("Each target class must contain at least n_folds samples.")
+        raise ValueError("Each class must contain at least n_folds samples.")
 
     validate_features(X)
 
     ensure_directories()
 
     logger.info(
-        "Starting %s training with %d-fold cross-validation.",
+        "Starting %s with %d-fold CV.",
         model_name,
         n_folds,
     )
@@ -695,7 +801,6 @@ def train_model_cv(
     )
 
     fold_metrics = []
-
     fold_models = []
 
     params = MODEL_PARAMETERS[model_name]()
@@ -704,9 +809,9 @@ def train_model_cv(
 
     with mlflow.start_run(run_name=model_name) as run:
 
-        # -------------------------------------------------
-        # Log Parameters
-        # -------------------------------------------------
+        # ---------------------------------------------
+        # Log parameters
+        # ---------------------------------------------
 
         mlflow.log_params(
             {
@@ -719,39 +824,20 @@ def train_model_cv(
             }
         )
 
-        mlflow.log_param(
-            "model_type",
-            model_name,
+        mlflow.log_params(
+            {
+                "model_type": model_name,
+                "n_folds": n_folds,
+                "n_features": X.shape[1],
+                "n_samples": X.shape[0],
+                "random_seed": seed,
+                "categorical_features": len(get_categorical_columns(X)),
+            }
         )
 
-        mlflow.log_param(
-            "n_folds",
-            n_folds,
-        )
-
-        mlflow.log_param(
-            "n_features",
-            X.shape[1],
-        )
-
-        mlflow.log_param(
-            "n_samples",
-            X.shape[0],
-        )
-
-        mlflow.log_param(
-            "random_seed",
-            seed,
-        )
-
-        mlflow.log_param(
-            "categorical_features",
-            len(get_categorical_columns(X)),
-        )
-
-        # -------------------------------------------------
-        # Cross Validation
-        # -------------------------------------------------
+        # ---------------------------------------------
+        # Cross-validation
+        # ---------------------------------------------
 
         for fold, (train_idx, val_idx) in enumerate(
             skf.split(X, y),
@@ -759,36 +845,24 @@ def train_model_cv(
         ):
 
             logger.info(
-                "Training %s | Fold %d/%d",
+                "%s | Fold %d/%d",
                 model_name,
                 fold,
                 n_folds,
             )
 
             X_train = X.iloc[train_idx].copy()
-
             X_val = X.iloc[val_idx].copy()
 
             y_train = y[train_idx]
-
             y_val = y[val_idx]
 
-            # ---------------------------------------------
-            # Train
-            # ---------------------------------------------
-
-            trainer = MODEL_TRAINERS[model_name]
-
-            model = trainer(
+            model = MODEL_TRAINERS[model_name](
                 X_train,
                 y_train,
                 X_val,
                 y_val,
             )
-
-            # ---------------------------------------------
-            # Predict
-            # ---------------------------------------------
 
             val_predictions = predict_model(
                 model,
@@ -797,12 +871,7 @@ def train_model_cv(
             )
 
             oof_predictions[val_idx] = val_predictions
-
             prediction_assigned[val_idx] = True
-
-            # ---------------------------------------------
-            # Evaluate
-            # ---------------------------------------------
 
             metrics = evaluate_model(
                 y_val,
@@ -810,7 +879,6 @@ def train_model_cv(
             )
 
             fold_metrics.append(metrics)
-
             fold_models.append(model)
 
             print_metrics(
@@ -818,30 +886,22 @@ def train_model_cv(
                 model_name=f"{model_name} - Fold {fold}",
             )
 
-            # ---------------------------------------------
-            # MLflow Fold Logging
-            # ---------------------------------------------
-
             log_available_metrics(
                 metrics,
                 prefix=f"fold_{fold}_",
             )
 
-            # ---------------------------------------------
-            # Fold Metadata
-            # ---------------------------------------------
-
             logger.info(
-                "%s Fold %d completed | ROC-AUC: %s | KS: %s",
+                "%s Fold %d | ROC-AUC: %s | KS: %s",
                 model_name,
                 fold,
-                metrics["roc_auc"],
-                metrics["ks"],
+                metrics.get("roc_auc"),
+                metrics.get("ks"),
             )
 
-        # -------------------------------------------------
-        # Cross Validation Completion
-        # -------------------------------------------------
+        # ---------------------------------------------
+        # Validate OOF predictions
+        # ---------------------------------------------
 
         if not prediction_assigned.all():
             raise RuntimeError("Some observations did not receive OOF predictions.")
@@ -849,18 +909,9 @@ def train_model_cv(
         if not np.all(np.isfinite(oof_predictions)):
             raise RuntimeError("OOF predictions contain invalid values.")
 
-        training_time_seconds = time.time() - training_start
-
-        training_time_minutes = training_time_seconds / 60
-
-        # -------------------------------------------------
-        # Overall OOF Evaluation
-        # -------------------------------------------------
-
-        logger.info(
-            "Evaluating overall OOF performance for %s.",
-            model_name,
-        )
+        # ---------------------------------------------
+        # Overall OOF evaluation
+        # ---------------------------------------------
 
         oof_metrics = evaluate_model(
             y,
@@ -872,27 +923,23 @@ def train_model_cv(
             model_name=f"{model_name} - Overall OOF",
         )
 
-        # -------------------------------------------------
-        # MLflow Overall Metrics
-        # -------------------------------------------------
-
         log_available_metrics(
             oof_metrics,
             prefix="oof_",
         )
+
+        training_time_seconds = time.time() - training_start
+
+        training_time_minutes = training_time_seconds / 60
 
         mlflow.log_metric(
             "training_time_minutes",
             float(training_time_minutes),
         )
 
-        # -------------------------------------------------
-        # Save OOF Predictions
-        # -------------------------------------------------
-
-        oof_filename = f"{model_name.lower()}_oof.parquet"
-
-        oof_path = OOF_DIR / oof_filename
+        # ---------------------------------------------
+        # Save OOF predictions
+        # ---------------------------------------------
 
         oof_data = pd.DataFrame(
             {
@@ -904,13 +951,15 @@ def train_model_cv(
         if applicant_ids is not None:
 
             if len(applicant_ids) != len(y):
-                raise ValueError("Applicant ID length does not match target length.")
+                raise ValueError("Applicant ID length mismatch.")
 
             oof_data.insert(
                 0,
                 ID_COLUMN,
                 applicant_ids,
             )
+
+        oof_path = OOF_DIR / f"{model_name.lower()}_oof.parquet"
 
         oof_data.to_parquet(
             oof_path,
@@ -922,16 +971,14 @@ def train_model_cv(
             artifact_path="oof_predictions",
         )
 
-        # -------------------------------------------------
-        # Select Best Fold Model
-        # -------------------------------------------------
+        # ---------------------------------------------
+        # Select best fold model
+        # ---------------------------------------------
 
-        fold_auc_scores = [metrics["roc_auc"] for metrics in fold_metrics]
+        fold_auc_scores = [metrics.get("roc_auc") for metrics in fold_metrics]
 
         if any(score is None for score in fold_auc_scores):
-            raise RuntimeError(
-                "Unable to select best fold model because ROC-AUC is unavailable."
-            )
+            raise RuntimeError("Cannot select best fold: ROC-AUC unavailable.")
 
         best_fold_idx = int(np.argmax(fold_auc_scores))
 
@@ -939,13 +986,11 @@ def train_model_cv(
 
         best_fold_auc = float(fold_auc_scores[best_fold_idx])
 
-        # -------------------------------------------------
-        # Save Model
-        # -------------------------------------------------
+        # ---------------------------------------------
+        # Save model
+        # ---------------------------------------------
 
-        model_filename = f"{model_name.lower()}_model.pkl"
-
-        model_path = MODELS_DIR / model_filename
+        model_path = MODELS_DIR / f"{model_name.lower()}_model.pkl"
 
         joblib.dump(
             best_model,
@@ -954,42 +999,42 @@ def train_model_cv(
         )
 
         logger.info(
-            "Saved best fold model to %s",
+            "Saved model: %s",
             model_path,
         )
 
-        # -------------------------------------------------
-        # Save Feature Metadata
-        # -------------------------------------------------
+        # ---------------------------------------------
+        # Save metadata
+        # ---------------------------------------------
 
-        feature_metadata = {
-            "model_name": model_name,
-            "feature_columns": X.columns.tolist(),
-            "categorical_columns": get_categorical_columns(X),
-            "n_features": int(X.shape[1]),
-            "n_training_samples": int(X.shape[0]),
-            "best_fold": int(best_fold_idx + 1),
-            "best_fold_roc_auc": best_fold_auc,
-            "random_seed": int(seed),
-        }
+        _, categories = normalize_categorical_features(X)
+
+        feature_metadata = build_feature_metadata(
+            X=X,
+            categories=categories,
+            model_name=model_name,
+            seed=seed,
+        )
+
+        feature_metadata.update(
+            {
+                "best_fold": best_fold_idx + 1,
+                "best_fold_roc_auc": best_fold_auc,
+                "oof_roc_auc": oof_metrics.get("roc_auc"),
+                "oof_ks": oof_metrics.get("ks"),
+            }
+        )
 
         metadata_path = MODELS_DIR / f"{model_name.lower()}_metadata.json"
 
-        with open(
+        save_json(
+            feature_metadata,
             metadata_path,
-            "w",
-            encoding="utf-8",
-        ) as file:
+        )
 
-            json.dump(
-                make_json_serializable(feature_metadata),
-                file,
-                indent=4,
-            )
-
-        # -------------------------------------------------
-        # MLflow Model Logging
-        # -------------------------------------------------
+        # ---------------------------------------------
+        # MLflow model logging
+        # ---------------------------------------------
 
         try:
 
@@ -1008,18 +1053,20 @@ def train_model_cv(
                 )
 
         except Exception:
-            logger.exception("Failed to log model artifact to MLflow.")
 
-        # -------------------------------------------------
-        # Run Information
-        # -------------------------------------------------
+            logger.exception("MLflow model logging failed.")
+
+        # ---------------------------------------------
+        # Run information
+        # ---------------------------------------------
 
         run_id = run.info.run_id
 
-        logger.info(
-            "MLflow run completed: %s",
-            run_id,
-        )
+    logger.info(
+        "%s training completed in %.2f minutes.",
+        model_name,
+        training_time_minutes,
+    )
 
     return {
         "model_name": model_name,
@@ -1035,20 +1082,18 @@ def train_model_cv(
     }
 
 
-# ---------------------------------------------------------
-# Model Comparison
-# ---------------------------------------------------------
+# =========================================================
+# MODEL COMPARISON
+# =========================================================
 
 
 def compare_trained_models(
     results: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """
-    Compare all trained models using OOF metrics.
-    """
+    """Compare trained models using OOF ROC-AUC."""
 
     if not results:
-        raise ValueError("No model results available for comparison.")
+        raise ValueError("No model results available.")
 
     metrics_by_model = {
         result["model_name"]: result["oof_metrics"] for result in results
@@ -1063,27 +1108,22 @@ def compare_trained_models(
     if not valid_results:
         raise RuntimeError("No model has a valid ROC-AUC score.")
 
-    sorted_results = sorted(
+    return max(
         valid_results,
         key=lambda result: result["oof_metrics"]["roc_auc"],
-        reverse=True,
     )
 
-    return sorted_results[0]
 
-
-# ---------------------------------------------------------
-# Save Training Reports
-# ---------------------------------------------------------
+# =========================================================
+# SAVE REPORTS
+# =========================================================
 
 
 def save_model_comparison(
     results: list[dict[str, Any]],
     best_model: dict[str, Any],
 ) -> None:
-    """
-    Save model comparison and best model information.
-    """
+    """Save model comparison and best model information."""
 
     ensure_directories()
 
@@ -1101,69 +1141,53 @@ def save_model_comparison(
 
     comparison_path = REPORTS_DIR / "model_comparison.json"
 
-    with open(
+    save_json(
+        comparison,
         comparison_path,
-        "w",
-        encoding="utf-8",
-    ) as file:
+    )
 
-        json.dump(
-            make_json_serializable(comparison),
-            file,
-            indent=4,
-        )
-
-    best_metrics = best_model["oof_metrics"]
+    metrics = best_model["oof_metrics"]
 
     best_model_info = {
         "model_name": best_model["model_name"],
         "run_id": best_model["run_id"],
         "best_model_path": best_model["best_model_path"],
         "metadata_path": best_model["metadata_path"],
-        "roc_auc": best_metrics["roc_auc"],
-        "average_precision": best_metrics["average_precision"],
-        "ks": best_metrics["ks"],
-        "f1": best_metrics["f1"],
-        "precision": best_metrics["precision"],
-        "recall": best_metrics["recall"],
-        "lift_at_10": best_metrics["lift_at_10"],
-        "lift_at_20": best_metrics["lift_at_20"],
+        "roc_auc": metrics.get("roc_auc"),
+        "average_precision": metrics.get("average_precision"),
+        "ks": metrics.get("ks"),
+        "f1": metrics.get("f1"),
+        "precision": metrics.get("precision"),
+        "recall": metrics.get("recall"),
+        "lift_at_10": metrics.get("lift_at_10"),
+        "lift_at_20": metrics.get("lift_at_20"),
     }
 
     best_model_path = MODELS_DIR / "best_model_info.json"
 
-    with open(
+    save_json(
+        best_model_info,
         best_model_path,
-        "w",
-        encoding="utf-8",
-    ) as file:
-
-        json.dump(
-            make_json_serializable(best_model_info),
-            file,
-            indent=4,
-        )
+    )
 
     logger.info(
-        "Saved model comparison to %s",
+        "Saved comparison report: %s",
         comparison_path,
     )
 
     logger.info(
-        "Saved best model information to %s",
+        "Saved best model information: %s",
         best_model_path,
     )
 
 
-# ---------------------------------------------------------
-# Main Pipeline
-# ---------------------------------------------------------
+# =========================================================
+# MAIN PIPELINE
+# =========================================================
 
 
 def main() -> None:
-    """
-    Execute the complete multi-model training pipeline.
-    """
+    """Execute the complete multi-model training pipeline."""
 
     print("\n" + "=" * 75)
     print("CREDIT RISK - MULTI-MODEL TRAINING PIPELINE")
@@ -1171,23 +1195,14 @@ def main() -> None:
 
     ensure_directories()
 
-    # -----------------------------------------------------
-    # Load Dataset
-    # -----------------------------------------------------
-
     df = load_features()
 
     applicant_ids = None
 
     if ID_COLUMN in df.columns:
-
         applicant_ids = df[ID_COLUMN].to_numpy()
 
     X, y = prepare_data(df)
-
-    # -----------------------------------------------------
-    # Train Models
-    # -----------------------------------------------------
 
     models_to_train = [
         "LightGBM",
@@ -1215,34 +1230,22 @@ def main() -> None:
 
         results.append(result)
 
-    # -----------------------------------------------------
-    # Compare Models
-    # -----------------------------------------------------
-
     print("\n" + "=" * 75)
     print("FINAL MODEL COMPARISON")
     print("=" * 75)
 
     best_model = compare_trained_models(results)
 
-    print("\n" + "-" * 75)
+    print(f"\nBEST MODEL: {best_model['model_name']}")
 
-    print(f"BEST MODEL: {best_model['model_name']}")
-
-    print(f"OOF ROC-AUC: {best_model['oof_metrics']['roc_auc']:.6f}")
+    print(f"OOF ROC-AUC: " f"{best_model['oof_metrics']['roc_auc']:.6f}")
 
     print(
         f"OOF Average Precision: "
         f"{best_model['oof_metrics']['average_precision']:.6f}"
     )
 
-    print(f"OOF KS: {best_model['oof_metrics']['ks']:.6f}")
-
-    print("-" * 75)
-
-    # -----------------------------------------------------
-    # Save Reports
-    # -----------------------------------------------------
+    print(f"OOF KS: " f"{best_model['oof_metrics']['ks']:.6f}")
 
     save_model_comparison(
         results,
@@ -1257,12 +1260,8 @@ def main() -> None:
 
     print(f"Model path: {best_model['best_model_path']}")
 
-    print(f"Comparison report: {REPORTS_DIR / 'model_comparison.json'}")
+    print(f"Comparison report: " f"{REPORTS_DIR / 'model_comparison.json'}")
 
-
-# ---------------------------------------------------------
-# Entry Point
-# ---------------------------------------------------------
 
 if __name__ == "__main__":
     main()

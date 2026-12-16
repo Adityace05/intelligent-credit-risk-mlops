@@ -1,77 +1,206 @@
-# Python
+# ============================================================
+# PYTHON
+# ============================================================
+
 __pycache__/
 *.py[cod]
 *$py.class
+*.so
+
+.Python
+build/
+dist/
+wheels/
+*.egg-info/
+.eggs/
+
+# ============================================================
+# VIRTUAL ENVIRONMENTS
+# ============================================================
+
 venv/
 env/
 .venv/
+ENV/
 
-# Data (DVC tracks this)
-data/raw/
-data/interim/
-data/processed/
-data/features/
-!data/raw/.gitkeep
-!data/interim/.gitkeep
-!data/processed/.gitkeep
-!data/features/.gitkeep
+# ============================================================
+# ENVIRONMENT VARIABLES AND SECRETS
+# ============================================================
 
-# Models
-models/*.joblib
-models/*.pkl
-models/*.cbm
-models/*.txt
-
-# MLflow
-mlruns/
-
-# Airflow
-airflow/logs/
-airflow/*.cfg
-
-# Logs
-logs/
-*.log
-
-# DVC cache
-.dvc/cache/
-.dvc/tmp/
-
-# Environment
 .env
-.env.local
+.env.*
+!.env.example
 
-# Kaggle
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+secrets/
+credentials/
+service-account*.json
+
+# Kaggle credentials
 kaggle.json
 .kaggle/
 access_token
 
-# IDE
+# ============================================================
+# DATASETS
+# ============================================================
+
+# Ignore actual dataset files but retain DVC pointer files.
+
+data/raw/*
+!data/raw/.gitkeep
+!data/raw/*.dvc
+
+data/interim/*
+!data/interim/.gitkeep
+!data/interim/*.dvc
+
+data/processed/*
+!data/processed/.gitkeep
+!data/processed/*.dvc
+
+data/features/*
+!data/features/.gitkeep
+!data/features/*.dvc
+
+# Temporary dataset files
+*.parquet.tmp
+*.csv.tmp
+
+# ============================================================
+# MODEL ARTIFACTS
+# ============================================================
+
+# Ignore trained model binaries.
+
+models/*.pkl
+models/*.joblib
+models/*.cbm
+models/*.model
+models/*.bin
+
+# Ignore generated model text dumps.
+models/*.txt
+
+# Keep model metadata and documentation tracked.
+!models/*.json
+!models/README.md
+!models/.gitkeep
+
+# ============================================================
+# MLFLOW
+# ============================================================
+
+mlruns/
+mlartifacts/
+mlflow.db
+mlflow.db-shm
+mlflow.db-wal
+
+# ============================================================
+# DVC
+# ============================================================
+
+.dvc/cache/
+.dvc/tmp/
+.dvc/config.local
+
+# ============================================================
+# LOGS
+# ============================================================
+
+logs/
+*.log
+*.log.*
+
+# ============================================================
+# AIRFLOW
+# ============================================================
+
+airflow/logs/
+airflow/*.cfg
+airflow/__pycache__/
+
+# ============================================================
+# CATBOOST
+# ============================================================
+
+catboost_info/
+
+# ============================================================
+# REPORTS AND EXPERIMENT OUTPUTS
+# ============================================================
+
+reports/*.parquet
+reports/*.csv
+reports/*.xlsx
+
+reports/oof/
+reports/oof_predictions/
+
+# ============================================================
+# NOTEBOOKS
+# ============================================================
+
+.ipynb_checkpoints/
+*/.ipynb_checkpoints/
+
+# ============================================================
+# TESTING
+# ============================================================
+
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# ============================================================
+# IDE AND EDITORS
+# ============================================================
+
 .vscode/
 .idea/
 *.swp
+*.swo
+*~
 
-# Jupyter
-.ipynb_checkpoints/
+# ============================================================
+# OPERATING SYSTEM
+# ============================================================
 
-# Testing
-.pytest_cache/
-.coverage
-htmlcov/
-
-# OS
 .DS_Store
+.AppleDouble
+.LSOverride
 Thumbs.db
+Desktop.ini
 
-# Grafana
+# ============================================================
+# MONITORING
+# ============================================================
+
 monitoring/grafana/data/
+monitoring/prometheus/data/
 
-# CatBoost
-catboost_info/
+# ============================================================
+# TEMPORARY FILES
+# ============================================================
 
-# OOF predictions
-reports/oof/
-reports/oof_predictions.parquet
+*.tmp
+*.temp
+*.bak
+*.orig
+*.old
 
-# Large reports
-reports/*.parquet
+# ============================================================
+# DOCKER
+# ============================================================
+
+.docker/
+docker-compose.override.yml

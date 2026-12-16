@@ -1,55 +1,134 @@
-# Python
+# ============================================================
+# PYTHON CACHE
+# ============================================================
+
 __pycache__/
 *.py[cod]
+*$py.class
+*.so
 *.egg-info/
-.pytest_cache/
 
-# Virtual environments
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ============================================================
+# VIRTUAL ENVIRONMENTS
+# ============================================================
+
 venv/
 env/
 .venv/
 .conda/
+ENV/
 
-# Data (not needed at serving time)
+# ============================================================
+# DATASETS
+# ============================================================
+
 data/raw/
 data/interim/
 data/processed/
 data/features/
-!data/features/.gitkeep
 
-# Training artifacts
+*.csv
+*.parquet
+*.feather
+
+# ============================================================
+# TRAINING AND EXPERIMENT ARTIFACTS
+# ============================================================
+
 mlruns/
+mlartifacts/
 catboost_info/
+
 reports/
 notebooks/
 tests/
+
 airflow/
 monitoring/
 docker/
 
-# Models (only need specific ones)
-models/*.joblib
-models/*.cbm
-models/lightgbm_model.pkl
-models/lightgbm_tuned_model.pkl
-# Keep: xgboost_model.pkl, feature_metadata.json, best_model_info.json
+# ============================================================
+# DVC
+# ============================================================
 
-# Git
-.git/
-.gitignore
 .dvc/
 .dvcignore
 
-# Config
+# ============================================================
+# GIT
+# ============================================================
+
+.git/
+.gitignore
+.gitattributes
+
+# ============================================================
+# ENVIRONMENT VARIABLES AND SECRETS
+# ============================================================
+
 .env
-.env.local
+.env.*
+!.env.example
 
-# Docs
-README.md
-*.md
+kaggle.json
+.kaggle/
+access_token
+
+secrets/
+credentials/
+
+# ============================================================
+# MODEL ARTIFACTS
+# ============================================================
+
+# Keep trained .pkl files because the API loads the
+# selected model using joblib.
+
+models/*.joblib
+models/*.cbm
+models/*.bin
+
+# Keep:
+# models/xgboost_model.pkl
+# models/lightgbm_model.pkl
+# models/catboost_model.pkl
+# models/best_model_info.json
+# models/feature_metadata.json
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+
 docs/
+*.md
 
-# IDE
+# ============================================================
+# IDE AND EDITORS
+# ============================================================
+
 .vscode/
 .idea/
 *.swp
+*.swo
+
+# ============================================================
+# OPERATING SYSTEM
+# ============================================================
+
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# ============================================================
+# TEMPORARY FILES
+# ============================================================
+
+*.log
+*.tmp
+*.temp
+*.bak
+*.old

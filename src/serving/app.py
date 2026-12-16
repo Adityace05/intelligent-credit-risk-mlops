@@ -1,59 +1,62 @@
 """
 Credit Risk Prediction API
---------------------------
-Production-oriented FastAPI application for credit default prediction.
+==========================
+
+Production-oriented FastAPI service for credit default prediction.
 
 Features:
-- Startup model and metadata validation
-- Configurable model and metadata paths
+- Dynamic model loading
+- Metadata-driven feature preparation
+- Native categorical feature support
 - Pydantic request validation
-- Centralized feature preparation
-- Structured logging
 - Health and readiness endpoints
-- Safe exception handling
+- Structured logging
 - Configurable decision threshold
+- Safe exception handling
 
 Run:
     uvicorn src.serving.app:app --host 0.0.0.0 --port 8000
 """
 
-import os
+from __future__ import annotations
+
 import json
 import logging
+import os
 
-from pathlib import Path
-from datetime import datetime, timezone
 from contextlib import asynccontextmanager
-from typing import Optional
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 import joblib
 import numpy as np
 import pandas as pd
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, ConfigDict, field_validator
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # ============================================================
 # 1. CONFIGURATION
 # ============================================================
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-
-MODEL_PATH = Path(
-    os.getenv("MODEL_PATH", str(PROJECT_ROOT / "models" / "xgboost_model.pkl"))
-)
+MODELS_DIR = PROJECT_ROOT / "models"
 
 METADATA_PATH = Path(
     os.getenv(
-        "FEATURE_METADATA_PATH", str(PROJECT_ROOT / "models" / "feature_metadata.json")
+        "FEATURE_METADATA_PATH",
+        str(MODELS_DIR / "feature_metadata.json"),
     )
 )
 
+MODEL_PATH_ENV = os.getenv("MODEL_PATH")
+
 MODEL_THRESHOLD = float(os.getenv("MODEL_THRESHOLD", "0.25"))
 
-API_VERSION = "1.1.0"
+API_VERSION = "2.0.0"
 
+MISSING_CATEGORY_TOKEN = "__MISSING__"
 
 # ============================================================
 # 2. LOGGING
@@ -61,198 +64,293 @@ API_VERSION = "1.1.0"
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
-    format=("%(asctime)s | " "%(levelname)s | " "%(name)s | " "%(message)s"),
+    format=("%(asctime)s | %(levelname)s | " "%(name)s | %(message)s"),
 )
 
 logger = logging.getLogger("credit-risk-api")
 
 
 # ============================================================
-# 3. GLOBAL MODEL STATE
+# 3. GLOBAL STATE
 # ============================================================
 
 model = None
-model_info = None
+model_info: dict[str, Any] | None = None
 
-feature_columns = None
-feature_defaults = None
+feature_columns: list[str] = []
+categorical_columns: list[str] = []
+
+category_vocabularies: dict[str, list] = {}
+feature_defaults: dict[str, Any] = {}
 
 model_ready = False
 
 
 # ============================================================
-# 4. MODEL LOADING
+# 4. MODEL PATH RESOLUTION
 # ============================================================
 
 
-def load_model_artifacts():
+def resolve_model_path(metadata: dict) -> Path:
     """
-    Load the trained model and feature metadata.
+    Resolve the model artifact path.
 
-    Raises:
-        FileNotFoundError:
-            If model or metadata is missing.
-
-        ValueError:
-            If metadata is invalid.
+    Priority:
+    1. MODEL_PATH environment variable
+    2. best_model_path from best_model_info.json
+    3. Standard model filename
     """
+
+    if MODEL_PATH_ENV:
+        path = Path(MODEL_PATH_ENV)
+
+        if not path.is_absolute():
+            path = PROJECT_ROOT / path
+
+        return path
+
+    best_info_path = MODELS_DIR / "best_model_info.json"
+
+    if best_info_path.exists():
+
+        with best_info_path.open("r", encoding="utf-8") as file:
+            best_info = json.load(file)
+
+        candidate = best_info.get("best_model_path")
+
+        if candidate:
+
+            path = Path(candidate)
+
+            if not path.is_absolute():
+                path = PROJECT_ROOT / path
+
+            if path.exists():
+                return path
+
+    selected_model = str(
+        metadata.get("selected_model") or metadata.get("model_name") or "xgboost"
+    ).lower()
+
+    filename_map = {
+        "xgboost": "xgboost_model.pkl",
+        "lightgbm": "lightgbm_model.pkl",
+        "catboost": "catboost_model.pkl",
+    }
+
+    filename = filename_map.get(
+        selected_model,
+        f"{selected_model}_model.pkl",
+    )
+
+    return MODELS_DIR / filename
+
+
+# ============================================================
+# 5. METADATA VALIDATION
+# ============================================================
+
+
+def validate_metadata(metadata: dict) -> None:
+    """Validate metadata required for model inference."""
+
+    required_keys = [
+        "feature_columns",
+        "categorical_columns",
+        "category_vocabularies",
+        "feature_defaults",
+    ]
+
+    for key in required_keys:
+
+        if key not in metadata:
+            raise ValueError(f"Missing metadata field: {key}")
+
+    columns = metadata["feature_columns"]
+    categorical = metadata["categorical_columns"]
+    vocabularies = metadata["category_vocabularies"]
+    defaults = metadata["feature_defaults"]
+
+    if not isinstance(columns, list) or not columns:
+        raise ValueError("Invalid feature_columns.")
+
+    if len(columns) != len(set(columns)):
+        raise ValueError("Duplicate feature columns found.")
+
+    if not isinstance(categorical, list):
+        raise ValueError("Invalid categorical_columns.")
+
+    if not isinstance(vocabularies, dict):
+        raise ValueError("Invalid category_vocabularies.")
+
+    if not isinstance(defaults, dict):
+        raise ValueError("Invalid feature_defaults.")
+
+    column_set = set(columns)
+
+    if not set(categorical).issubset(column_set):
+        raise ValueError("Categorical columns must be included in feature_columns.")
+
+    if not column_set.issubset(set(defaults)):
+        missing = column_set - set(defaults)
+
+        raise ValueError(f"Missing feature defaults: {sorted(missing)}")
+
+    for column in categorical:
+
+        if column not in vocabularies:
+            raise ValueError(f"Missing category vocabulary for {column}")
+
+        vocabulary = vocabularies[column]
+
+        if not isinstance(vocabulary, list) or not vocabulary:
+            raise ValueError(f"Invalid category vocabulary for {column}")
+
+        if len(vocabulary) != len(set(vocabulary)):
+            raise ValueError(f"Duplicate categories for {column}")
+
+        if defaults[column] not in vocabulary:
+            raise ValueError(
+                f"Default category for {column} " "is not present in its vocabulary."
+            )
+
+    logger.info(
+        "Metadata validated | Features=%d | Categorical=%d",
+        len(columns),
+        len(categorical),
+    )
+
+
+# ============================================================
+# 6. MODEL LOADING
+# ============================================================
+
+
+def load_model_artifacts() -> None:
+    """Load and validate model and feature metadata."""
 
     global model
     global model_info
     global feature_columns
+    global categorical_columns
+    global category_vocabularies
     global feature_defaults
     global model_ready
 
-    logger.info("Starting model initialization...")
-
-    # --------------------------------------------------------
-    # Load model
-    # --------------------------------------------------------
-
-    if not MODEL_PATH.is_file():
-
-        raise FileNotFoundError(f"Model file not found: {MODEL_PATH}")
-
-    loaded_model = joblib.load(MODEL_PATH)
-
-    if not hasattr(loaded_model, "predict_proba"):
-
-        raise ValueError("Loaded model does not support predict_proba().")
-
-    # --------------------------------------------------------
-    # Load metadata
-    # --------------------------------------------------------
+    logger.info("Initializing prediction service.")
 
     if not METADATA_PATH.is_file():
-
-        raise FileNotFoundError(f"Feature metadata not found: {METADATA_PATH}")
+        raise FileNotFoundError(f"Metadata file not found: {METADATA_PATH}")
 
     with METADATA_PATH.open("r", encoding="utf-8") as file:
-
         metadata = json.load(file)
 
-    columns = metadata.get("feature_columns")
-    defaults = metadata.get("feature_defaults")
+    validate_metadata(metadata)
 
-    if not isinstance(columns, list) or not columns:
+    model_path = resolve_model_path(metadata)
 
-        raise ValueError("Invalid feature_columns in metadata.")
+    if not model_path.is_file():
+        raise FileNotFoundError(f"Model artifact not found: {model_path}")
 
-    if not isinstance(defaults, dict):
+    loaded_model = joblib.load(model_path)
 
-        raise ValueError("Invalid feature_defaults in metadata.")
+    if not hasattr(loaded_model, "predict_proba"):
+        raise ValueError("Loaded model does not support predict_proba().")
 
-    if len(columns) != len(set(columns)):
+    columns = metadata["feature_columns"]
 
-        raise ValueError("Duplicate feature names found in metadata.")
+    # Validate model feature count when available.
+    expected_features = getattr(
+        loaded_model,
+        "n_features_in_",
+        None,
+    )
 
-    missing_defaults = set(columns) - set(defaults)
+    if expected_features is not None and expected_features != len(columns):
+        raise ValueError(
+            f"Model expects {expected_features} features, "
+            f"but metadata contains {len(columns)}."
+        )
 
-    if missing_defaults:
+    # Validate positive class.
+    classes = getattr(loaded_model, "classes_", None)
 
-        raise ValueError(f"Missing feature defaults: {sorted(missing_defaults)}")
+    if classes is not None and 1 not in list(classes):
+        raise ValueError(f"Positive class 1 not found. Classes: {classes}")
 
-    if not all(np.isfinite(float(defaults[col])) for col in columns):
-
-        raise ValueError("Feature metadata contains non-finite default values.")
-
-    # --------------------------------------------------------
-    # Validate model feature count
-    # --------------------------------------------------------
-
-    if hasattr(loaded_model, "n_features_in_"):
-
-        expected_features = loaded_model.n_features_in_
-
-        if expected_features != len(columns):
-
-            raise ValueError(
-                f"Model expects {expected_features} features, "
-                f"but metadata contains {len(columns)}."
-            )
-
-    # --------------------------------------------------------
-    # Identify positive class
-    # --------------------------------------------------------
-
-    if hasattr(loaded_model, "classes_"):
-
-        classes = list(loaded_model.classes_)
-
-        if 1 not in classes:
-
-            raise ValueError(f"Positive class 1 not found. Model classes: {classes}")
-
-    # --------------------------------------------------------
-    # Assign global state only after validation
-    # --------------------------------------------------------
-
+    # Assign validated state.
     model = loaded_model
 
     feature_columns = columns
 
-    feature_defaults = {col: float(defaults[col]) for col in columns}
+    categorical_columns = metadata["categorical_columns"]
+
+    category_vocabularies = metadata["category_vocabularies"]
+
+    feature_defaults = metadata["feature_defaults"]
 
     model_info = {
-        "model_name": metadata.get("model_name", "XGBoost"),
-        "model_version": metadata.get("model_version", "1.0.0"),
-        "roc_auc": metadata.get("model_roc_auc"),
-        "ks_statistic": metadata.get("model_ks"),
-        "n_features": len(columns),
-        "model_file": MODEL_PATH.name,
+        "model_name": metadata.get(
+            "model_name",
+            metadata.get("selected_model", "Unknown"),
+        ),
+        "model_version": metadata.get(
+            "model_version",
+            "1.0.0",
+        ),
+        "roc_auc": metadata.get("oof_roc_auc"),
+        "ks_statistic": metadata.get("oof_ks"),
+        "n_features": len(feature_columns),
+        "model_file": model_path.name,
+        "metadata_version": metadata.get(
+            "metadata_version",
+            "unknown",
+        ),
     }
 
     model_ready = True
 
     logger.info(
-        "Model loaded successfully | " "Model=%s | Features=%d",
+        "Model loaded successfully | Model=%s | Features=%d",
         model_info["model_name"],
-        len(columns),
+        len(feature_columns),
     )
 
 
 # ============================================================
-# 5. APPLICATION LIFECYCLE
+# 7. APPLICATION LIFECYCLE
 # ============================================================
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """
-    Load model artifacts during application startup.
-
-    The application fails to start if required artifacts
-    are missing or invalid.
-    """
 
     try:
-
         load_model_artifacts()
 
-        logger.info("Credit Risk API startup successful.")
+        logger.info("API startup successful.")
 
     except Exception:
-
-        logger.exception("Application startup failed during model initialization.")
-
+        logger.exception("API startup failed during model initialization.")
         raise
 
     yield
 
-    logger.info("Credit Risk API shutting down.")
-
     global model_ready
     model_ready = False
 
+    logger.info("API shutdown completed.")
+
 
 # ============================================================
-# 6. FASTAPI APPLICATION
+# 8. FASTAPI APPLICATION
 # ============================================================
 
 app = FastAPI(
     title="Credit Risk Prediction API",
     description=(
-        "Machine learning API for estimating " "loan default probability using XGBoost."
+        "Machine learning API for estimating loan default "
+        "probability using an engineered credit-risk model."
     ),
     version=API_VERSION,
     lifespan=lifespan,
@@ -260,7 +358,7 @@ app = FastAPI(
 
 
 # ============================================================
-# 7. REQUEST SCHEMA
+# 9. REQUEST SCHEMA
 # ============================================================
 
 
@@ -268,11 +366,10 @@ class ApplicantData(BaseModel):
     """
     Simplified applicant information.
 
-    Historical bureau, previous-loan and repayment features
-    are not collected through this request.
+    Historical bureau, previous application and repayment
+    features are not collected by this API.
 
-    Those unavailable features currently use training-data
-    median defaults.
+    Unavailable features use training-derived defaults.
     """
 
     model_config = ConfigDict(
@@ -282,19 +379,43 @@ class ApplicantData(BaseModel):
 
     # Demographics
 
-    age_years: float = Field(..., ge=18, le=100, description="Applicant age in years.")
+    age_years: float = Field(
+        ...,
+        ge=18,
+        le=100,
+        description="Applicant age in years.",
+    )
 
-    gender: str = Field(..., description="Applicant gender: M or F.")
+    gender: str = Field(
+        ...,
+        description="Gender: M or F.",
+    )
 
     # Financial information
 
-    amt_income_total: float = Field(..., gt=0, description="Annual income.")
+    amt_income_total: float = Field(
+        ...,
+        gt=0,
+        description="Annual income.",
+    )
 
-    amt_credit: float = Field(..., gt=0, description="Requested credit amount.")
+    amt_credit: float = Field(
+        ...,
+        gt=0,
+        description="Requested credit amount.",
+    )
 
-    amt_annuity: float = Field(..., gt=0, description="Annual loan annuity.")
+    amt_annuity: float = Field(
+        ...,
+        gt=0,
+        description="Annual loan annuity.",
+    )
 
-    amt_goods_price: float = Field(..., gt=0, description="Price of goods.")
+    amt_goods_price: float = Field(
+        ...,
+        gt=0,
+        description="Price of goods.",
+    )
 
     # External credit scores
 
@@ -340,13 +461,12 @@ class ApplicantData(BaseModel):
 
     @field_validator("gender")
     @classmethod
-    def validate_gender(cls, value):
+    def validate_gender(cls, value: str) -> str:
 
         value = value.upper()
 
         if value not in {"M", "F"}:
-
-            raise ValueError("Gender must be either M or F.")
+            raise ValueError("Gender must be M or F.")
 
         return value
 
@@ -364,129 +484,176 @@ class ApplicantData(BaseModel):
         "cnt_children",
     )
     @classmethod
-    def validate_finite_values(cls, value):
+    def validate_finite_values(cls, value: float) -> float:
 
         if not np.isfinite(value):
-
             raise ValueError("Input must be a finite number.")
+
+        return value
+
+    @field_validator(
+        "employed_years",
+    )
+    @classmethod
+    def validate_employment_age(
+        cls,
+        value: float,
+        info,
+    ) -> float:
+
+        age = info.data.get("age_years")
+
+        if age is not None and value > age:
+            raise ValueError("Employment years cannot exceed applicant age.")
 
         return value
 
 
 # ============================================================
-# 8. RESPONSE SCHEMA
+# 10. RESPONSE SCHEMA
 # ============================================================
 
 
 class PredictionResponse(BaseModel):
 
-    model_config = ConfigDict(protected_namespaces=())
+    model_config = ConfigDict(
+        protected_namespaces=(),
+    )
 
     probability_default: float
-
     probability_repaid: float
 
     decision: str
-
     risk_band: str
 
     model_version: str
-
     timestamp: str
 
     notice: str
 
 
 # ============================================================
-# 9. FEATURE ENGINEERING FOR API
+# 11. FEATURE ENGINEERING
 # ============================================================
 
 
-def prepare_features(data: ApplicantData) -> pd.DataFrame:
+def safe_divide(
+    numerator: float,
+    denominator: float,
+) -> float:
+    """Division with zero-denominator protection."""
+
+    return float(numerator / denominator) if denominator != 0 else 0.0
+
+
+def prepare_features(
+    data: ApplicantData,
+) -> pd.DataFrame:
     """
-    Convert applicant information into the model's
-    expected feature representation.
+    Construct model input using training metadata.
 
-    Unavailable historical features use training medians.
-
-    Derived features are recalculated using the supplied
-    applicant information.
+    Feature order and categorical vocabularies are taken
+    directly from feature_metadata.json.
     """
 
-    if feature_columns is None or feature_defaults is None:
+    if not feature_columns:
+        raise RuntimeError("Feature metadata is not initialized.")
 
-        raise RuntimeError("Feature metadata has not been initialized.")
-
-    # --------------------------------------------------------
-    # Start with training median values
-    # --------------------------------------------------------
-
+    # Start with training-derived defaults.
     features = pd.DataFrame(
         [feature_defaults],
         columns=feature_columns,
     )
+
+    income = data.amt_income_total
+    credit = data.amt_credit
+    annuity = data.amt_annuity
+    goods = data.amt_goods_price
+
+    family = data.cnt_fam_members
+    children = data.cnt_children
+
+    age = data.age_years
+    employed = data.employed_years
 
     # --------------------------------------------------------
     # Direct feature mapping
     # --------------------------------------------------------
 
     direct_features = {
-        "AMT_INCOME_TOTAL": data.amt_income_total,
-        "AMT_CREDIT": data.amt_credit,
-        "AMT_ANNUITY": data.amt_annuity,
-        "AMT_GOODS_PRICE": data.amt_goods_price,
-        "CNT_FAM_MEMBERS": data.cnt_fam_members,
-        "CNT_CHILDREN": data.cnt_children,
+        "AMT_INCOME_TOTAL": income,
+        "AMT_CREDIT": credit,
+        "AMT_ANNUITY": annuity,
+        "AMT_GOODS_PRICE": goods,
+        "CNT_FAM_MEMBERS": family,
+        "CNT_CHILDREN": children,
         "EXT_SOURCE_1": data.ext_source_1,
         "EXT_SOURCE_2": data.ext_source_2,
         "EXT_SOURCE_3": data.ext_source_3,
-        "AGE_YEARS": data.age_years,
-        "EMPLOYED_YEARS": data.employed_years,
-        # Original Home Credit day-based features
-        "DAYS_BIRTH": -data.age_years * 365.25,
-        "DAYS_EMPLOYED": -data.employed_years * 365.25,
+        "AGE_YEARS": age,
+        "EMPLOYED_YEARS": employed,
+        "DAYS_BIRTH": -age * 365.25,
+        "DAYS_EMPLOYED": -employed * 365.25,
+        "CODE_GENDER": data.gender,
     }
-
-    for column, value in direct_features.items():
-
-        if column in features.columns:
-
-            features.loc[0, column] = value
 
     # --------------------------------------------------------
     # Derived financial features
+    # Formulas match application feature engineering.
     # --------------------------------------------------------
 
-    income = data.amt_income_total
-
-    credit = data.amt_credit
-
-    annuity = data.amt_annuity
-
-    goods = data.amt_goods_price
-
-    family = data.cnt_fam_members
-
-    children = data.cnt_children
-
     derived_features = {
-        "CREDIT_INCOME_RATIO": credit / income,
-        "ANNUITY_INCOME_RATIO": annuity / income,
-        "CREDIT_TERM": credit / annuity,
-        "CREDIT_GOODS_RATIO": credit / goods,
-        "INCOME_PER_PERSON": income / (family + 1),
-        "INCOME_PER_CHILD": income / (children + 1),
-        "ANNUITY_CREDIT_RATIO": annuity / credit,
-        "DOWN_PAYMENT_RATIO": (goods - credit) / goods,
-        "INCOME_PER_FAMILY_MEMBER": income / (family + 1),
-        "EMPLOYMENT_RATIO": data.employed_years / (data.age_years + 1),
-        "START_WORK_AGE": data.age_years - data.employed_years,
-        "RETIREMENT_AGE_REMAINING": 65 - data.age_years,
-        "EMPLOYMENT_STABILITY": data.employed_years / (data.age_years - 18 + 1),
+        "CREDIT_INCOME_RATIO": safe_divide(
+            credit,
+            income + 1,
+        ),
+        "ANNUITY_INCOME_RATIO": safe_divide(
+            annuity,
+            income + 1,
+        ),
+        "CREDIT_TERM": safe_divide(
+            credit,
+            annuity + 1,
+        ),
+        "CREDIT_GOODS_RATIO": safe_divide(
+            credit,
+            goods + 1,
+        ),
+        "INCOME_PER_PERSON": safe_divide(
+            income,
+            family + 1,
+        ),
+        "INCOME_PER_CHILD": safe_divide(
+            income,
+            children + 1,
+        ),
+        "ANNUITY_CREDIT_RATIO": safe_divide(
+            annuity,
+            credit + 1,
+        ),
+        "DOWN_PAYMENT_RATIO": safe_divide(
+            goods - credit,
+            goods + 1,
+        ),
+        "INCOME_PER_FAMILY_MEMBER": safe_divide(
+            income,
+            family + 1,
+        ),
+        "EMPLOYMENT_RATIO": safe_divide(
+            employed,
+            age + 1,
+        ),
+        "START_WORK_AGE": age - employed,
+        "AGE_AT_ID_PUBLISH": age,
+        "RETIREMENT_AGE_REMAINING": 65 - age,
+        "EMPLOYMENT_STABILITY": safe_divide(
+            employed,
+            age - 18 + 1,
+        ),
     }
 
     # --------------------------------------------------------
-    # External score features
+    # External source score features
     # --------------------------------------------------------
 
     scores = np.array(
@@ -520,100 +687,145 @@ def prepare_features(data: ApplicantData) -> pd.DataFrame:
     )
 
     # --------------------------------------------------------
-    # Apply derived features
+    # Assign supplied and engineered features
     # --------------------------------------------------------
 
-    for column, value in derived_features.items():
+    all_features = {
+        **direct_features,
+        **derived_features,
+    }
 
-        if column in features.columns:
+    for column, value in all_features.items():
 
+        if column in feature_columns:
             features.loc[0, column] = value
 
     # --------------------------------------------------------
-    # Final validation
+    # Categorical feature reconstruction
     # --------------------------------------------------------
 
-    features = features[feature_columns]
+    for column in categorical_columns:
 
-    features = features.replace(
+        vocabulary = category_vocabularies[column]
+
+        value = features.loc[0, column]
+
+        if pd.isna(value) or value not in vocabulary:
+            value = (
+                MISSING_CATEGORY_TOKEN
+                if MISSING_CATEGORY_TOKEN in vocabulary
+                else feature_defaults[column]
+            )
+
+        features[column] = pd.Categorical(
+            [value],
+            categories=vocabulary,
+        )
+
+    # --------------------------------------------------------
+    # Numeric feature validation
+    # --------------------------------------------------------
+
+    numeric_columns = [
+        column for column in feature_columns if column not in categorical_columns
+    ]
+
+    for column in numeric_columns:
+
+        features[column] = pd.to_numeric(
+            features[column],
+            errors="coerce",
+        )
+
+    features[numeric_columns] = features[numeric_columns].replace(
         [np.inf, -np.inf],
         np.nan,
     )
 
-    if features.isnull().any().any():
+    if features[numeric_columns].isnull().any().any():
+        raise ValueError("Prepared numeric features contain missing values.")
 
-        raise ValueError("Prepared features contain missing values.")
+    numeric_values = features[numeric_columns].to_numpy(dtype=np.float64)
 
-    if not np.isfinite(features.to_numpy(dtype=np.float64)).all():
+    if not np.isfinite(numeric_values).all():
+        raise ValueError("Prepared features contain non-finite numeric values.")
 
-        raise ValueError("Prepared features contain invalid numeric values.")
+    # Preserve exact training feature order.
+    features = features[feature_columns]
 
     return features
 
 
 # ============================================================
-# 10. PREDICTION FUNCTION
+# 12. MODEL PREDICTION
 # ============================================================
 
 
-def predict_default_probability(features: pd.DataFrame) -> float:
-    """
-    Generate default probability for an applicant.
-
-    Returns:
-        Probability of default for positive class 1.
-    """
+def predict_default_probability(
+    features: pd.DataFrame,
+) -> float:
+    """Return positive-class default probability."""
 
     if model is None:
-
         raise RuntimeError("Model is not initialized.")
 
-    probabilities = model.predict_proba(features)
+    # CatBoost requires categorical values as strings.
+    model_name = model_info["model_name"].lower() if model_info else ""
+
+    prediction_features = features.copy()
+
+    if "catboost" in model_name:
+
+        for column in categorical_columns:
+
+            prediction_features[column] = (
+                prediction_features[column]
+                .astype("object")
+                .fillna(MISSING_CATEGORY_TOKEN)
+                .astype(str)
+            )
+
+    probabilities = model.predict_proba(prediction_features)
 
     classes = list(model.classes_)
+
+    if 1 not in classes:
+        raise ValueError("Positive class 1 is not available.")
 
     positive_index = classes.index(1)
 
     probability = float(probabilities[0][positive_index])
 
     if not np.isfinite(probability):
-
         raise ValueError("Model returned an invalid probability.")
 
     if not 0 <= probability <= 1:
-
-        raise ValueError("Model probability is outside [0, 1].")
+        raise ValueError("Probability is outside the valid range.")
 
     return probability
 
 
 # ============================================================
-# 11. RISK CLASSIFICATION
+# 13. RISK CLASSIFICATION
 # ============================================================
 
 
 def classify_risk(probability: float) -> str:
-    """
-    Assign risk band based on predicted default probability.
-    """
 
     if probability < 0.10:
-
         return "LOW"
 
-    elif probability < 0.25:
-
+    if probability < 0.25:
         return "MEDIUM"
 
-    elif probability < 0.50:
-
+    if probability < 0.50:
         return "HIGH"
 
     return "VERY_HIGH"
 
 
 # ============================================================
-# 12. ROOT ENDPOINT
+# 14. ROOT ENDPOINT
 # ============================================================
 
 
@@ -632,17 +844,12 @@ def root():
 
 
 # ============================================================
-# 13. HEALTH ENDPOINT
+# 15. HEALTH ENDPOINT
 # ============================================================
 
 
 @app.get("/health")
 def health():
-    """
-    Liveness endpoint.
-
-    Indicates whether the API process is running.
-    """
 
     return {
         "status": "healthy",
@@ -652,21 +859,18 @@ def health():
 
 
 # ============================================================
-# 14. READINESS ENDPOINT
+# 16. READINESS ENDPOINT
 # ============================================================
 
 
 @app.get("/ready")
 def readiness():
-    """
-    Readiness endpoint.
-
-    Indicates whether the model and metadata are loaded.
-    """
 
     if not model_ready:
-
-        raise HTTPException(status_code=503, detail="Model is not ready.")
+        raise HTTPException(
+            status_code=503,
+            detail="Model is not ready.",
+        )
 
     return {
         "status": "ready",
@@ -677,7 +881,7 @@ def readiness():
 
 
 # ============================================================
-# 15. MODEL INFORMATION ENDPOINT
+# 17. MODEL INFORMATION
 # ============================================================
 
 
@@ -685,8 +889,10 @@ def readiness():
 def get_model_info():
 
     if not model_ready or model_info is None:
-
-        raise HTTPException(status_code=503, detail="Model information is unavailable.")
+        raise HTTPException(
+            status_code=503,
+            detail="Model information is unavailable.",
+        )
 
     return {
         **model_info,
@@ -696,7 +902,7 @@ def get_model_info():
 
 
 # ============================================================
-# 16. PREDICTION ENDPOINT
+# 18. PREDICTION ENDPOINT
 # ============================================================
 
 
@@ -705,54 +911,26 @@ def get_model_info():
     response_model=PredictionResponse,
 )
 def predict(data: ApplicantData):
-    """
-    Predict the probability of loan default.
-
-    Input:
-        ApplicantData
-
-    Output:
-        Default probability
-        Repayment probability
-        Risk band
-        Decision signal
-    """
 
     if not model_ready:
-
-        raise HTTPException(status_code=503, detail="Prediction service is not ready.")
+        raise HTTPException(
+            status_code=503,
+            detail="Prediction service is not ready.",
+        )
 
     try:
 
-        # ----------------------------------------------------
-        # Prepare model features
-        # ----------------------------------------------------
-
         features = prepare_features(data)
-
-        # ----------------------------------------------------
-        # Predict probability
-        # ----------------------------------------------------
 
         probability_default = predict_default_probability(features)
 
         probability_repaid = 1.0 - probability_default
 
-        # ----------------------------------------------------
-        # Risk classification
-        # ----------------------------------------------------
-
         risk_band = classify_risk(probability_default)
-
-        # ----------------------------------------------------
-        # Decision signal
-        # ----------------------------------------------------
 
         decision = "APPROVE" if probability_default < MODEL_THRESHOLD else "REJECT"
 
-        # ----------------------------------------------------
-        # Logging
-        # ----------------------------------------------------
+        timestamp = datetime.now(timezone.utc).isoformat()
 
         logger.info(
             "Prediction generated | " "Default Probability=%.4f | " "Risk=%s",
@@ -760,68 +938,43 @@ def predict(data: ApplicantData):
             risk_band,
         )
 
-        # ----------------------------------------------------
-        # Response
-        # ----------------------------------------------------
-
         return PredictionResponse(
-            probability_default=round(probability_default, 4),
-            probability_repaid=round(probability_repaid, 4),
+            probability_default=round(
+                probability_default,
+                4,
+            ),
+            probability_repaid=round(
+                probability_repaid,
+                4,
+            ),
             decision=decision,
             risk_band=risk_band,
             model_version=model_info["model_version"],
-            timestamp=datetime.now(timezone.utc).isoformat(),
+            timestamp=timestamp,
             notice=(
-                "This is an experimental model estimate. "
-                "Historical financial and repayment features "
-                "not supplied in the request are imputed using "
-                "training-data medians. This output is not a "
-                "real lending decision."
+                "This prediction uses a simplified applicant profile. "
+                "Historical bureau, previous-loan and repayment features "
+                "are populated using training-derived defaults. "
+                "This output should not be used as the sole basis "
+                "for a real lending decision."
             ),
         )
 
-    except (ValueError, RuntimeError):
+    except HTTPException:
+        raise
 
-        logger.exception("Prediction processing failed.")
+    except Exception as exc:
 
-        raise HTTPException(
-            status_code=422, detail="Unable to process the supplied applicant data."
-        )
-
-    except Exception:
-
-        logger.exception("Unexpected prediction error.")
+        logger.exception("Prediction failed.")
 
         raise HTTPException(
-            status_code=500, detail="An internal prediction error occurred."
-        )
+            status_code=500,
+            detail="Prediction failed due to an internal error.",
+        ) from exc
 
 
 # ============================================================
-# 17. GLOBAL EXCEPTION HANDLER
-# ============================================================
-
-
-@app.exception_handler(Exception)
-async def global_exception_handler(request: Request, exc: Exception):
-
-    logger.exception(
-        "Unhandled application exception: %s",
-        request.url.path,
-    )
-
-    return JSONResponse(
-        status_code=500,
-        content={
-            "error": "Internal Server Error",
-            "message": ("An unexpected error occurred."),
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        },
-    )
-
-
-# ============================================================
-# 18. LOCAL EXECUTION
+# 19. ENTRY POINT
 # ============================================================
 
 if __name__ == "__main__":
@@ -831,6 +984,6 @@ if __name__ == "__main__":
     uvicorn.run(
         "src.serving.app:app",
         host="0.0.0.0",
-        port=int(os.getenv("PORT", "8000")),
+        port=8000,
         reload=False,
     )
