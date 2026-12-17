@@ -45,11 +45,6 @@ catboost_info/
 
 reports/
 notebooks/
-tests/
-
-airflow/
-monitoring/
-docker/
 
 # ============================================================
 # DVC
@@ -80,24 +75,6 @@ access_token
 
 secrets/
 credentials/
-
-# ============================================================
-# MODEL ARTIFACTS
-# ============================================================
-
-# Keep trained .pkl files because the API loads the
-# selected model using joblib.
-
-models/*.joblib
-models/*.cbm
-models/*.bin
-
-# Keep:
-# models/xgboost_model.pkl
-# models/lightgbm_model.pkl
-# models/catboost_model.pkl
-# models/best_model_info.json
-# models/feature_metadata.json
 
 # ============================================================
 # DOCUMENTATION

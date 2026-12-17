@@ -1,17 +1,12 @@
 """
 Export canonical feature metadata for model serving.
 
-Responsibilities:
-    1. Identify the selected model.
-    2. Resolve its model-specific metadata.
-    3. Validate the metadata contract.
-    4. Export models/feature_metadata.json.
-
 Supports:
-    - LightGBM
-    - Tuned LightGBM
-    - XGBoost
-    - CatBoost
+    1. New training artifacts with model-selection metadata.
+    2. Legacy artifacts with feature_metadata.json.
+    3. XGBoost, LightGBM and CatBoost.
+
+The exporter never invents categorical vocabularies.
 """
 
 from __future__ import annotations
@@ -24,44 +19,31 @@ import math
 from pathlib import Path
 from typing import Any
 
-# =========================================================
-# LOGGING
-# =========================================================
-
-logger = logging.getLogger(__name__)
-
-
-# =========================================================
-# PROJECT CONFIGURATION
-# =========================================================
+# ============================================================
+# CONFIGURATION
+# ============================================================
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 DEFAULT_MODELS_DIR = PROJECT_ROOT / "models"
 
-BEST_MODEL_INFO_FILES = [
-    "best_model_info.json",
-    "best_tuned_model_info.json",
-]
-
 OUTPUT_METADATA = "feature_metadata.json"
 
 MISSING_CATEGORY = "__MISSING__"
 
+BEST_MODEL_INFO_FILES = (
+    "best_model_info.json",
+    "best_tuned_model_info.json",
+)
 
-MODEL_METADATA_CANDIDATES = {
-    "xgboost": [
-        "xgboost_metadata.json",
-    ],
-    "lightgbm": [
-        "lightgbm_metadata.json",
-        "lightgbm_tuned_metadata.json",
-    ],
-    "catboost": [
-        "catboost_metadata.json",
-    ],
+MODEL_ARTIFACTS = {
+    "xgboost": ("xgboost_model.pkl",),
+    "lightgbm": (
+        "lightgbm_model.pkl",
+        "lightgbm_tuned_model.pkl",
+    ),
+    "catboost": ("catboost_model.pkl",),
 }
-
 
 MODEL_ALIASES = {
     "xgb": "xgboost",
@@ -77,9 +59,11 @@ MODEL_ALIASES = {
 }
 
 
-# =========================================================
-# LOGGING CONFIGURATION
-# =========================================================
+# ============================================================
+# LOGGING
+# ============================================================
+
+logger = logging.getLogger(__name__)
 
 
 def setup_logging() -> None:
@@ -90,28 +74,25 @@ def setup_logging() -> None:
     )
 
 
-# =========================================================
+# ============================================================
 # JSON UTILITIES
-# =========================================================
+# ============================================================
 
 
 def load_json(path: Path) -> dict[str, Any]:
-    """Load and validate a JSON object."""
+    """Load a JSON object."""
 
     path = Path(path)
 
-    if not path.exists():
-        raise FileNotFoundError(f"File not found: {path}")
-
     if not path.is_file():
-        raise ValueError(f"Expected a file: {path}")
+        raise FileNotFoundError(f"File not found: {path}")
 
     try:
         with path.open("r", encoding="utf-8") as file:
             data = json.load(file)
 
     except json.JSONDecodeError as exc:
-        raise ValueError(f"Invalid JSON in {path}: {exc}") from exc
+        raise ValueError(f"Invalid JSON file: {path}") from exc
 
     if not isinstance(data, dict):
         raise ValueError(f"Expected a JSON object in {path}.")
@@ -158,12 +139,14 @@ def save_json(
         raise
 
 
-# =========================================================
+# ============================================================
 # MODEL NAME NORMALIZATION
-# =========================================================
+# ============================================================
 
 
-def normalize_model_name(model_name: str) -> str:
+def normalize_model_name(
+    model_name: str,
+) -> str:
     """Normalize model names."""
 
     if not isinstance(model_name, str):
@@ -176,25 +159,28 @@ def normalize_model_name(model_name: str) -> str:
         normalized,
     )
 
-    if normalized not in MODEL_METADATA_CANDIDATES:
+    if normalized not in MODEL_ARTIFACTS:
         raise ValueError(
             f"Unsupported model: {model_name}. "
-            f"Supported models: "
-            f"{list(MODEL_METADATA_CANDIDATES)}"
+            f"Supported models: {list(MODEL_ARTIFACTS)}"
         )
 
     return normalized
 
 
-# =========================================================
-# BEST MODEL INFORMATION
-# =========================================================
+# ============================================================
+# MODEL SELECTION
+# ============================================================
 
 
 def resolve_best_model_info(
     models_dir: Path,
-) -> tuple[dict[str, Any], Path]:
-    """Find the model selection information file."""
+) -> tuple[dict[str, Any] | None, Path | None]:
+    """
+    Find model-selection metadata.
+
+    Returns (None, None) for legacy artifacts.
+    """
 
     for filename in BEST_MODEL_INFO_FILES:
 
@@ -209,15 +195,15 @@ def resolve_best_model_info(
 
             return load_json(path), path
 
-    expected = [str(models_dir / filename) for filename in BEST_MODEL_INFO_FILES]
+    logger.warning("No model-selection file found. " "Checking legacy artifacts.")
 
-    raise FileNotFoundError(f"No model selection file found. Expected: {expected}")
+    return None, None
 
 
 def get_selected_model(
     best_model_info: dict[str, Any],
 ) -> str:
-    """Extract the selected model name."""
+    """Extract selected model name."""
 
     possible_keys = (
         "model_name",
@@ -236,45 +222,67 @@ def get_selected_model(
 
         if isinstance(value, dict):
 
-            nested_name = (
-                value.get("model_name") or value.get("name") or value.get("model")
-            )
+            nested = value.get("model_name") or value.get("name") or value.get("model")
 
-            if isinstance(nested_name, str):
-                return normalize_model_name(nested_name)
+            if isinstance(nested, str):
+                return normalize_model_name(nested)
 
-    raise ValueError(
-        "Could not identify selected model. " f"Expected one of: {possible_keys}"
-    )
+    raise ValueError("Unable to identify selected model.")
 
 
-# =========================================================
-# METADATA FILE RESOLUTION
-# =========================================================
+def infer_model_from_artifacts(
+    models_dir: Path,
+) -> tuple[str, Path]:
+    """
+    Infer the model only when exactly one supported
+    model artifact is available.
+    """
+
+    found = []
+
+    for model_name, filenames in MODEL_ARTIFACTS.items():
+
+        for filename in filenames:
+
+            candidate = models_dir / filename
+
+            if candidate.is_file():
+                found.append((model_name, candidate))
+
+    if not found:
+        raise FileNotFoundError("No supported model artifact found.")
+
+    if len(found) > 1:
+        raise ValueError(
+            "Multiple model artifacts found without "
+            "selection metadata. Cannot safely infer "
+            "the selected model: "
+            f"{[str(path) for _, path in found]}"
+        )
+
+    return found[0]
+
+
+# ============================================================
+# PATH RESOLUTION
+# ============================================================
 
 
 def resolve_recorded_path(
     value: str,
     models_dir: Path,
 ) -> Path:
-    """
-    Resolve a recorded path.
+    """Resolve an artifact path."""
 
-    Supports:
-        - Absolute paths
-        - Project-root-relative paths
-        - Models-directory-relative paths
-    """
-
-    path = Path(value)
+    path = Path(value).expanduser()
 
     if path.is_absolute():
         return path.resolve()
 
-    candidates = [
+    candidates = (
         (PROJECT_ROOT / path).resolve(),
         (models_dir / path).resolve(),
-    ]
+    )
 
     for candidate in candidates:
 
@@ -284,81 +292,90 @@ def resolve_recorded_path(
     return candidates[0]
 
 
-def resolve_model_metadata_path(
+def resolve_model_path(
     models_dir: Path,
     model_name: str,
-    best_model_info: dict[str, Any],
+    best_model_info: dict[str, Any] | None,
 ) -> Path:
-    """Resolve metadata belonging to the selected model."""
+    """Resolve the selected model artifact."""
 
-    models_dir = Path(models_dir).resolve()
+    if best_model_info:
 
-    # -----------------------------------------------------
-    # Explicit metadata path
-    # -----------------------------------------------------
+        for key in (
+            "best_model_path",
+            "model_path",
+        ):
 
-    possible_path_keys = (
-        "metadata_path",
-        "model_metadata_path",
-    )
+            value = best_model_info.get(key)
 
-    for key in possible_path_keys:
+            if isinstance(value, str) and value.strip():
 
-        value = best_model_info.get(key)
+                candidate = resolve_recorded_path(
+                    value,
+                    models_dir,
+                )
 
-        if not isinstance(value, str) or not value.strip():
-            continue
+                if candidate.is_file():
+                    return candidate
 
-        candidate = resolve_recorded_path(
-            value,
-            models_dir,
+                raise FileNotFoundError(
+                    f"Recorded model artifact does not exist: " f"{candidate}"
+                )
+
+    candidates = [
+        models_dir / filename
+        for filename in MODEL_ARTIFACTS[model_name]
+        if (models_dir / filename).is_file()
+    ]
+
+    if len(candidates) != 1:
+        raise FileNotFoundError(
+            f"Expected exactly one artifact for {model_name}; " f"found: {candidates}"
         )
 
-        if candidate.is_file():
-
-            logger.info(
-                "Using recorded metadata: %s",
-                candidate,
-            )
-
-            return candidate
-
-        logger.warning(
-            "Recorded metadata does not exist: %s",
-            candidate,
-        )
-
-    # -----------------------------------------------------
-    # Candidate metadata filenames
-    # -----------------------------------------------------
-
-    filenames = MODEL_METADATA_CANDIDATES.get(model_name)
-
-    if not filenames:
-        raise ValueError(f"No metadata candidates configured for {model_name}.")
-
-    for filename in filenames:
-
-        candidate = models_dir / filename
-
-        if candidate.is_file():
-
-            logger.info(
-                "Resolved metadata file: %s",
-                candidate,
-            )
-
-            return candidate
-
-    raise FileNotFoundError(
-        f"Metadata for {model_name} was not found. "
-        f"Expected: {[str(models_dir / f) for f in filenames]}"
-    )
+    return candidates[0].resolve()
 
 
-# =========================================================
+def resolve_metadata_path(
+    models_dir: Path,
+    best_model_info: dict[str, Any] | None,
+) -> Path:
+    """Resolve model-specific or legacy metadata."""
+
+    if best_model_info:
+
+        for key in (
+            "metadata_path",
+            "model_metadata_path",
+        ):
+
+            value = best_model_info.get(key)
+
+            if isinstance(value, str) and value.strip():
+
+                candidate = resolve_recorded_path(
+                    value,
+                    models_dir,
+                )
+
+                if candidate.is_file():
+                    return candidate
+
+                raise FileNotFoundError(
+                    f"Recorded metadata does not exist: " f"{candidate}"
+                )
+
+    legacy_path = models_dir / OUTPUT_METADATA
+
+    if legacy_path.is_file():
+        return legacy_path
+
+    raise FileNotFoundError("No model metadata file found.")
+
+
+# ============================================================
 # METADATA VALIDATION
-# =========================================================
+# ============================================================
 
 
 def validate_metadata(
@@ -367,86 +384,61 @@ def validate_metadata(
     """Validate the serving metadata contract."""
 
     if not isinstance(metadata, dict):
-        raise TypeError("Model metadata must be a dictionary.")
+        raise TypeError("Metadata must be a dictionary.")
 
-    required_keys = [
+    required = (
         "feature_columns",
-        "categorical_columns",
-        "category_vocabularies",
         "feature_defaults",
-    ]
+    )
 
-    missing_keys = [key for key in required_keys if key not in metadata]
+    missing = [key for key in required if key not in metadata]
 
-    if missing_keys:
-        raise ValueError(f"Missing metadata fields: {missing_keys}")
+    if missing:
+        raise ValueError(f"Missing metadata fields: {missing}")
 
-    # -----------------------------------------------------
-    # Feature columns
-    # -----------------------------------------------------
+    columns = metadata["feature_columns"]
 
-    feature_columns = metadata["feature_columns"]
+    defaults = metadata["feature_defaults"]
 
-    if not isinstance(feature_columns, list) or not feature_columns:
+    categorical = metadata.get(
+        "categorical_columns",
+        [],
+    )
+
+    vocabularies = metadata.get(
+        "category_vocabularies",
+        {},
+    )
+
+    if not isinstance(columns, list) or not columns:
         raise ValueError("feature_columns must be a non-empty list.")
 
-    if not all(
-        isinstance(column, str) and column.strip() for column in feature_columns
-    ):
+    if not all(isinstance(column, str) and column.strip() for column in columns):
         raise ValueError("Feature names must be non-empty strings.")
 
-    if len(feature_columns) != len(set(feature_columns)):
-        raise ValueError("Duplicate feature names detected.")
+    if len(columns) != len(set(columns)):
+        raise ValueError("Duplicate feature columns detected.")
 
-    # -----------------------------------------------------
-    # Categorical columns
-    # -----------------------------------------------------
+    if not isinstance(defaults, dict):
+        raise ValueError("feature_defaults must be a dictionary.")
 
-    categorical_columns = metadata["categorical_columns"]
-
-    if not isinstance(categorical_columns, list):
+    if not isinstance(categorical, list):
         raise ValueError("categorical_columns must be a list.")
-
-    if not all(isinstance(column, str) for column in categorical_columns):
-        raise ValueError("Categorical column names must be strings.")
-
-    if len(categorical_columns) != len(set(categorical_columns)):
-        raise ValueError("Duplicate categorical columns detected.")
-
-    feature_set = set(feature_columns)
-    categorical_set = set(categorical_columns)
-
-    unknown_categorical = categorical_set - feature_set
-
-    if unknown_categorical:
-        raise ValueError(
-            "Categorical columns not found in feature_columns: "
-            f"{sorted(unknown_categorical)}"
-        )
-
-    # -----------------------------------------------------
-    # Category vocabularies
-    # -----------------------------------------------------
-
-    vocabularies = metadata["category_vocabularies"]
 
     if not isinstance(vocabularies, dict):
         raise ValueError("category_vocabularies must be a dictionary.")
 
-    # -----------------------------------------------------
-    # Feature defaults
-    # -----------------------------------------------------
+    feature_set = set(columns)
+    categorical_set = set(categorical)
 
-    defaults = metadata["feature_defaults"]
-
-    if not isinstance(defaults, dict):
-        raise ValueError("feature_defaults must be a dictionary.")
+    if not categorical_set.issubset(feature_set):
+        raise ValueError("Categorical columns must exist in feature_columns.")
 
     missing_defaults = feature_set - set(defaults)
 
     if missing_defaults:
         raise ValueError(
-            "Missing defaults for features: " f"{sorted(missing_defaults)[:20]}"
+            "Missing feature defaults: " f"{sorted(missing_defaults)[:20]}"
         )
 
     missing_vocabularies = categorical_set - set(vocabularies)
@@ -456,304 +448,233 @@ def validate_metadata(
             "Missing categorical vocabularies: " f"{sorted(missing_vocabularies)}"
         )
 
-    # -----------------------------------------------------
-    # Numeric defaults
-    # -----------------------------------------------------
-
-    for column in feature_columns:
-
-        if column in categorical_set:
-            continue
-
-        value = defaults[column]
-
-        if isinstance(value, bool) or not isinstance(
-            value,
-            (int, float),
-        ):
-            raise ValueError(f"Numeric default for '{column}' must be a number.")
-
-        if not math.isfinite(float(value)):
-            raise ValueError(f"Numeric default for '{column}' must be finite.")
-
-    # -----------------------------------------------------
-    # Categorical vocabulary validation
-    # -----------------------------------------------------
-
     missing_token = metadata.get(
         "missing_category_token",
         MISSING_CATEGORY,
     )
 
-    if not isinstance(missing_token, str) or not missing_token:
-        raise ValueError("missing_category_token must be a non-empty string.")
+    for column in columns:
 
-    for column in categorical_columns:
+        value = defaults[column]
 
-        vocabulary = vocabularies[column]
+        if column in categorical_set:
 
-        if not isinstance(vocabulary, list) or not vocabulary:
-            raise ValueError(f"Invalid vocabulary for '{column}'.")
+            vocabulary = vocabularies[column]
 
-        if not all(isinstance(category, str) for category in vocabulary):
-            raise ValueError(f"Categories for '{column}' must be strings.")
+            if not isinstance(vocabulary, list) or not vocabulary:
+                raise ValueError(f"Invalid vocabulary for {column}.")
 
-        if len(vocabulary) != len(set(vocabulary)):
-            raise ValueError(f"Duplicate categories found for '{column}'.")
+            if not all(isinstance(category, str) for category in vocabulary):
+                raise ValueError(f"Categories for {column} must be strings.")
 
-        default_value = defaults[column]
+            if len(vocabulary) != len(set(vocabulary)):
+                raise ValueError(f"Duplicate categories for {column}.")
 
-        if not isinstance(default_value, str):
-            raise ValueError(f"Default category for '{column}' must be a string.")
+            if value not in vocabulary:
+                raise ValueError(f"Default for {column} is not in its vocabulary.")
 
-        if default_value not in vocabulary:
-            raise ValueError(
-                f"Default value '{default_value}' is not in "
-                f"the vocabulary for '{column}'."
-            )
+            if missing_token not in vocabulary:
+                raise ValueError(f"Missing category token absent from {column}.")
 
-        if missing_token not in vocabulary:
-            raise ValueError(
-                f"Missing category token '{missing_token}' "
-                f"is absent from '{column}' vocabulary."
-            )
+        else:
 
-    # -----------------------------------------------------
-    # Optional feature count validation
-    # -----------------------------------------------------
+            if isinstance(value, bool) or not isinstance(
+                value,
+                (int, float),
+            ):
+                raise ValueError(f"Numeric default for {column} must be numeric.")
+
+            if not math.isfinite(float(value)):
+                raise ValueError(f"Non-finite default found for {column}.")
 
     declared_count = metadata.get("n_features")
 
     if declared_count is not None:
 
-        if (
-            isinstance(declared_count, bool)
-            or not isinstance(declared_count, int)
-            or declared_count != len(feature_columns)
-        ):
+        if declared_count != len(columns):
             raise ValueError("n_features does not match feature_columns.")
 
     logger.info(
-        "Metadata validation successful: %d features, %d categorical.",
-        len(feature_columns),
-        len(categorical_columns),
+        "Metadata validation successful | " "Features=%d | Categorical=%d",
+        len(columns),
+        len(categorical),
     )
 
 
-# =========================================================
-# MODEL CONSISTENCY
-# =========================================================
-
-
-def validate_model_consistency(
-    model_metadata: dict[str, Any],
-    selected_model: str,
-) -> None:
-    """Ensure model metadata belongs to the selected model."""
-
-    metadata_model = model_metadata.get("model_name")
-
-    if not isinstance(metadata_model, str):
-        raise ValueError("Model metadata must contain a model_name.")
-
-    normalized_metadata_model = normalize_model_name(metadata_model)
-
-    if normalized_metadata_model != selected_model:
-        raise ValueError(
-            "Model selection and metadata do not match. "
-            f"Selected: {selected_model}; "
-            f"metadata: {metadata_model}."
-        )
-
-
-# =========================================================
+# ============================================================
 # CANONICAL METADATA
-# =========================================================
+# ============================================================
 
 
 def build_canonical_metadata(
     model_metadata: dict[str, Any],
-    best_model_info: dict[str, Any],
     model_name: str,
+    model_path: Path,
+    best_model_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build canonical metadata consumed by the serving API."""
+    """
+    Build metadata consumed by the serving API.
 
-    validate_metadata(model_metadata)
+    Legacy metadata is upgraded only when its defaults
+    are numeric. Categorical vocabularies are never guessed.
+    """
 
-    validate_model_consistency(
-        model_metadata,
-        model_name,
+    best_model_info = best_model_info or {}
+
+    canonical = dict(model_metadata)
+
+    # Legacy metadata did not store categorical details.
+    if "categorical_columns" not in canonical:
+        canonical["categorical_columns"] = []
+
+    if "category_vocabularies" not in canonical:
+        canonical["category_vocabularies"] = {}
+
+    canonical.update(
+        {
+            "metadata_version": "2.2",
+            "model_name": model_name,
+            "selected_model": model_name,
+            "model_path": str(
+                model_path.relative_to(PROJECT_ROOT)
+                if model_path.is_relative_to(PROJECT_ROOT)
+                else model_path
+            ),
+            "n_features": len(canonical["feature_columns"]),
+            "missing_category_token": canonical.get(
+                "missing_category_token",
+                MISSING_CATEGORY,
+            ),
+        }
     )
 
-    canonical = {
-        "metadata_version": "2.1",
-        "model_name": model_metadata["model_name"],
-        "selected_model": model_name,
-        "feature_columns": model_metadata["feature_columns"],
-        "categorical_columns": model_metadata["categorical_columns"],
-        "category_vocabularies": model_metadata["category_vocabularies"],
-        "feature_defaults": model_metadata["feature_defaults"],
-        "n_features": len(model_metadata["feature_columns"]),
-        "n_training_samples": model_metadata.get("n_training_samples"),
-        "random_seed": model_metadata.get(
-            "random_seed",
-            42,
-        ),
-        "missing_category_token": model_metadata.get(
-            "missing_category_token",
-            MISSING_CATEGORY,
-        ),
-        "selection_metric": best_model_info.get(
-            "selection_metric",
-            "oof_roc_auc",
-        ),
-        "selection_score": (
-            best_model_info.get("selection_score")
-            if best_model_info.get("selection_score") is not None
-            else best_model_info.get("roc_auc")
-        ),
-        "model_path": best_model_info.get("best_model_path"),
-        "metadata_source": best_model_info.get("metadata_path"),
+    # Preserve useful training metrics.
+    metric_mapping = {
+        "model_roc_auc": "model_roc_auc",
+        "model_ks": "model_ks",
+        "roc_auc": "selection_score",
+        "ks": "selection_ks",
+        "oof_roc_auc": "oof_roc_auc",
+        "oof_ks": "oof_ks",
     }
 
-    # Preserve model-specific metadata.
+    for source, destination in metric_mapping.items():
 
-    excluded_keys = {
-        "feature_columns",
-        "categorical_columns",
-        "category_vocabularies",
-        "feature_defaults",
-    }
+        value = best_model_info.get(source)
 
-    for key, value in model_metadata.items():
+        if value is not None:
+            canonical[destination] = value
 
-        if key not in canonical and key not in excluded_keys:
-            canonical[key] = value
+    if best_model_info.get("selection_metric"):
+        canonical["selection_metric"] = best_model_info["selection_metric"]
 
     return canonical
 
 
-# =========================================================
+# ============================================================
 # EXPORT PIPELINE
-# =========================================================
+# ============================================================
 
 
 def export_metadata(
     models_dir: Path = DEFAULT_MODELS_DIR,
 ) -> Path:
-    """Export canonical metadata for the selected model."""
+    """Export canonical serving metadata."""
 
     models_dir = Path(models_dir).resolve()
 
-    logger.info("Starting metadata export.")
-
     logger.info(
-        "Models directory: %s",
+        "Starting metadata export from %s",
         models_dir,
     )
 
-    # -----------------------------------------------------
-    # Model selection
-    # -----------------------------------------------------
+    best_model_info, selection_path = resolve_best_model_info(models_dir)
 
-    best_model_info, selection_file = resolve_best_model_info(models_dir)
+    if best_model_info:
 
-    model_name = get_selected_model(best_model_info)
+        model_name = get_selected_model(best_model_info)
 
-    logger.info(
-        "Selected model: %s",
+    else:
+
+        model_name, inferred_path = infer_model_from_artifacts(models_dir)
+
+        logger.warning(
+            "Selected model inferred from artifact: %s",
+            inferred_path.name,
+        )
+
+    model_path = resolve_model_path(
+        models_dir,
         model_name,
+        best_model_info,
     )
 
-    # -----------------------------------------------------
-    # Metadata resolution
-    # -----------------------------------------------------
+    metadata_path = resolve_metadata_path(
+        models_dir,
+        best_model_info,
+    )
 
-    metadata_path = resolve_model_metadata_path(
-        models_dir=models_dir,
-        model_name=model_name,
-        best_model_info=best_model_info,
+    logger.info(
+        "Reading feature metadata: %s",
+        metadata_path,
     )
 
     model_metadata = load_json(metadata_path)
 
-    # -----------------------------------------------------
-    # Canonical metadata
-    # -----------------------------------------------------
-
-    canonical_metadata = build_canonical_metadata(
+    canonical = build_canonical_metadata(
         model_metadata=model_metadata,
-        best_model_info=best_model_info,
         model_name=model_name,
+        model_path=model_path,
+        best_model_info=best_model_info,
     )
 
-    canonical_metadata["selection_file"] = str(selection_file.resolve())
+    if selection_path:
+        canonical["selection_file"] = str(selection_path.resolve())
 
-    canonical_metadata["metadata_source"] = str(metadata_path.resolve())
+    canonical["metadata_source"] = str(metadata_path.resolve())
 
-    # -----------------------------------------------------
-    # Final validation
-    # -----------------------------------------------------
-
-    validate_metadata(canonical_metadata)
-
-    # -----------------------------------------------------
-    # Save
-    # -----------------------------------------------------
+    validate_metadata(canonical)
 
     output_path = models_dir / OUTPUT_METADATA
 
     save_json(
-        canonical_metadata,
+        canonical,
         output_path,
     )
 
     logger.info("Canonical metadata exported successfully.")
 
     logger.info(
-        "Output: %s",
+        "Model: %s | Features: %d | Output: %s",
+        model_name,
+        canonical["n_features"],
         output_path,
-    )
-
-    logger.info(
-        "Features: %d",
-        canonical_metadata["n_features"],
-    )
-
-    logger.info(
-        "Categorical features: %d",
-        len(canonical_metadata["categorical_columns"]),
     )
 
     return output_path
 
 
-# =========================================================
-# COMMAND LINE ARGUMENTS
-# =========================================================
+# ============================================================
+# COMMAND LINE
+# ============================================================
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Export canonical model feature metadata."
-    )
+
+    parser = argparse.ArgumentParser(description="Export canonical model metadata.")
 
     parser.add_argument(
         "--models-dir",
         type=Path,
         default=DEFAULT_MODELS_DIR,
-        help="Directory containing model metadata files.",
+        help="Directory containing model artifacts.",
     )
 
     return parser.parse_args()
 
 
-# =========================================================
-# MAIN
-# =========================================================
-
-
 def main() -> None:
+
     setup_logging()
 
     args = parse_args()
