@@ -23,6 +23,7 @@ import logging
 from typing import Any
 
 import numpy as np
+import pandas as pd
 
 from sklearn.metrics import (
     accuracy_score,
@@ -52,63 +53,113 @@ def _validate_inputs(
     """
     Validate actual labels and predicted probabilities.
 
+    Args:
+        y_true:
+            Actual binary labels.
+
+        y_pred_proba:
+            Predicted probability of the positive class.
+            Must be a one-dimensional array.
+
     Returns:
         Validated labels and probabilities.
     """
 
-    y_true = np.asarray(y_true).reshape(-1)
+    # -----------------------------------------------------
+    # Validate actual labels
+    # -----------------------------------------------------
 
-    y_pred_proba = np.asarray(
-        y_pred_proba,
-        dtype=np.float64,
-    ).reshape(-1)
+    y_true = np.asarray(y_true)
+
+    if y_true.ndim == 2 and y_true.shape[1] == 1:
+        y_true = y_true.ravel()
+
+    elif y_true.ndim != 1:
+        raise ValueError(
+            "y_true must be a one-dimensional array " "or a single-column array."
+        )
 
     if len(y_true) == 0:
         raise ValueError("Evaluation data cannot be empty.")
 
-    if len(y_true) != len(y_pred_proba):
+    # Convert labels safely to numeric values.
+    try:
+
+        y_true_numeric = pd.to_numeric(
+            pd.Series(y_true),
+            errors="coerce",
+        )
+
+    except (TypeError, ValueError) as exc:
+
+        raise ValueError("y_true must contain numeric binary labels.") from exc
+
+    if y_true_numeric.isna().any():
+
+        raise ValueError("y_true contains missing or non-numeric values.")
+
+    y_true_numeric = y_true_numeric.to_numpy(dtype=np.float64)
+
+    if not np.isfinite(y_true_numeric).all():
+
+        raise ValueError("y_true contains infinite values.")
+
+    if not np.isin(
+        y_true_numeric,
+        [0, 1],
+    ).all():
+
+        raise ValueError("y_true must contain only binary labels: 0 and 1.")
+
+    # -----------------------------------------------------
+    # Validate predicted probabilities
+    # -----------------------------------------------------
+
+    y_pred_proba = np.asarray(y_pred_proba)
+
+    if y_pred_proba.ndim == 2 and y_pred_proba.shape[1] == 1:
+        y_pred_proba = y_pred_proba.ravel()
+
+    elif y_pred_proba.ndim != 1:
+
+        raise ValueError(
+            "y_pred_proba must be one-dimensional and "
+            "contain probabilities for the positive class. "
+            "For predict_proba output, select the positive "
+            "class column explicitly."
+        )
+
+    try:
+
+        y_pred_proba = y_pred_proba.astype(np.float64)
+
+    except (TypeError, ValueError) as exc:
+
+        raise ValueError("Predicted probabilities must be numeric.") from exc
+
+    if len(y_true_numeric) != len(y_pred_proba):
+
         raise ValueError(
             "y_true and y_pred_proba must contain " "the same number of samples."
         )
 
-    if pd_is_missing(y_true).any():
-        raise ValueError("y_true contains missing values.")
+    if not np.isfinite(y_pred_proba).all():
 
-    if not np.isin(y_true, [0, 1]).all():
-        raise ValueError("y_true must contain only binary labels: 0 and 1.")
-
-    if not np.all(np.isfinite(y_pred_proba)):
         raise ValueError("Predicted probabilities contain NaN or infinite values.")
 
     if np.any((y_pred_proba < 0) | (y_pred_proba > 1)):
+
         raise ValueError("Predicted probabilities must be between 0 and 1.")
 
     return (
-        y_true.astype(np.int32),
+        y_true_numeric.astype(np.int32),
         y_pred_proba,
     )
 
 
-def pd_is_missing(values: np.ndarray) -> np.ndarray:
-    """Check missing values without requiring pandas."""
-
-    try:
-        return np.asarray(
-            [value is None for value in values],
-            dtype=bool,
-        ) | np.asarray(
-            [
-                isinstance(value, (float, np.floating)) and np.isnan(value)
-                for value in values
-            ],
-            dtype=bool,
-        )
-
-    except (TypeError, ValueError):
-        return np.zeros(
-            len(values),
-            dtype=bool,
-        )
+# =========================================================
+# THRESHOLD VALIDATION
+# =========================================================
 
 
 def _validate_threshold(
@@ -116,15 +167,28 @@ def _validate_threshold(
 ) -> float:
     """Validate the classification threshold."""
 
-    threshold = float(threshold)
+    try:
+
+        threshold = float(threshold)
+
+    except (TypeError, ValueError) as exc:
+
+        raise ValueError("Threshold must be numeric.") from exc
 
     if not np.isfinite(threshold):
+
         raise ValueError("Threshold must be a finite number.")
 
-    if not 0 < threshold < 1:
-        raise ValueError("Threshold must be strictly between 0 and 1.")
+    if not 0 <= threshold <= 1:
+
+        raise ValueError("Threshold must be between 0 and 1.")
 
     return threshold
+
+
+# =========================================================
+# TOP-K VALIDATION
+# =========================================================
 
 
 def _validate_fraction(
@@ -132,12 +196,48 @@ def _validate_fraction(
 ) -> float:
     """Validate a top-K fraction."""
 
-    k = float(k)
+    try:
+
+        k = float(k)
+
+    except (TypeError, ValueError) as exc:
+
+        raise ValueError("k must be numeric.") from exc
 
     if not np.isfinite(k) or not 0 < k <= 1:
+
         raise ValueError("k must be greater than 0 and at most 1.")
 
     return k
+
+
+# =========================================================
+# TOP-K SELECTION
+# =========================================================
+
+
+def _get_top_k_indices(
+    y_pred_proba: np.ndarray,
+    k: float,
+) -> np.ndarray:
+    """
+    Return indices of the highest-risk observations.
+
+    Uses stable sorting so tied scores are handled
+    deterministically for a fixed input ordering.
+    """
+
+    top_k_count = max(
+        1,
+        int(np.ceil(len(y_pred_proba) * k)),
+    )
+
+    sorted_indices = np.argsort(
+        -y_pred_proba,
+        kind="mergesort",
+    )
+
+    return sorted_indices[:top_k_count]
 
 
 # =========================================================
@@ -152,15 +252,16 @@ def ks_statistic(
     """
     Calculate the Kolmogorov-Smirnov statistic.
 
-    KS measures the maximum separation between the cumulative
-    distributions of positive and negative observations.
+    KS measures the maximum separation between the
+    cumulative distributions of positive and negative
+    observations.
 
     Returns:
         KS value between 0 and 1.
         None when only one target class exists.
 
-    Equal prediction scores are evaluated together to avoid
-    artificially inflating KS due to tied scores.
+    Equal prediction scores are evaluated together to
+    avoid artificially inflating KS due to tied scores.
     """
 
     y_true, y_pred_proba = _validate_inputs(
@@ -173,7 +274,11 @@ def ks_statistic(
     negatives = np.sum(y_true == 0)
 
     if positives == 0 or negatives == 0:
-        logger.warning("KS cannot be calculated because only one target class exists.")
+
+        logger.warning(
+            "KS cannot be calculated because only one " "target class exists."
+        )
+
         return None
 
     order = np.argsort(
@@ -189,6 +294,8 @@ def ks_statistic(
 
     cumulative_negatives = np.cumsum(sorted_labels == 0) / negatives
 
+    # Evaluate cumulative distributions only at the
+    # end of each group of identical prediction scores.
     group_end = np.r_[
         sorted_scores[:-1] != sorted_scores[1:],
         True,
@@ -215,8 +322,8 @@ def lift_at_k(
     Calculate lift among the top K fraction of predictions.
 
     Example:
-        Lift@10% = 3.5 means that the highest-risk 10% of
-        applicants have 3.5 times the overall default rate.
+        Lift@10% = 3.5 means that the highest-risk 10%
+        have 3.5 times the overall default rate.
     """
 
     y_true, y_pred_proba = _validate_inputs(
@@ -229,26 +336,19 @@ def lift_at_k(
     overall_positive_rate = float(np.mean(y_true == 1))
 
     if overall_positive_rate == 0:
+
         logger.warning(
-            "Lift cannot be calculated because there are no positive observations."
+            "Lift cannot be calculated because there " "are no positive observations."
         )
+
         return None
 
-    n_samples = len(y_true)
-
-    top_k_count = max(
-        1,
-        int(np.ceil(n_samples * k)),
+    top_indices = _get_top_k_indices(
+        y_pred_proba,
+        k,
     )
 
-    sorted_indices = np.argsort(
-        -y_pred_proba,
-        kind="mergesort",
-    )
-
-    top_k_labels = y_true[sorted_indices[:top_k_count]]
-
-    top_k_positive_rate = float(np.mean(top_k_labels == 1))
+    top_k_positive_rate = float(np.mean(y_true[top_indices] == 1))
 
     return float(top_k_positive_rate / overall_positive_rate)
 
@@ -264,8 +364,8 @@ def recall_at_k(
     k: float = 0.10,
 ) -> float | None:
     """
-    Calculate the proportion of all actual defaulters
-    captured within the top K% highest-risk applicants.
+    Calculate the proportion of actual defaulters captured
+    within the top K fraction of highest-risk applicants.
 
     Example:
         Recall@10% = 0.40 means the highest-risk 10%
@@ -284,19 +384,12 @@ def recall_at_k(
     if total_positives == 0:
         return None
 
-    top_k_count = max(
-        1,
-        int(np.ceil(len(y_true) * k)),
+    top_indices = _get_top_k_indices(
+        y_pred_proba,
+        k,
     )
 
-    sorted_indices = np.argsort(
-        -y_pred_proba,
-        kind="mergesort",
-    )
-
-    top_k_labels = y_true[sorted_indices[:top_k_count]]
-
-    captured_positives = int(np.sum(top_k_labels == 1))
+    captured_positives = int(np.sum(y_true[top_indices] == 1))
 
     return float(captured_positives / total_positives)
 
@@ -350,6 +443,7 @@ def evaluate_model(
     Evaluate a binary classification model.
 
     Metrics:
+
         Classification:
             - Accuracy
             - Balanced Accuracy

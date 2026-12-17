@@ -4,10 +4,10 @@ Master Feature Engineering Pipeline for Credit Risk Prediction.
 Pipeline:
     1. Load application train/test data.
     2. Generate application-level features.
-    3. Generate shared auxiliary features.
+    3. Generate auxiliary features.
     4. Merge auxiliary features.
     5. Validate feature integrity.
-    6. Synchronize train/test feature schemas.
+    6. Synchronize train/test schemas.
     7. Optimize memory usage.
     8. Save engineered datasets to Parquet.
     9. Generate feature schema metadata.
@@ -65,17 +65,13 @@ console = Console()
 # CONSTANTS
 # ============================================================
 
-ID_COLUMN = "SK_ID_CURR"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-TARGET_COLUMN = "TARGET"
+DEFAULT_ID_COLUMN = "SK_ID_CURR"
+
+DEFAULT_TARGET_COLUMN = "TARGET"
 
 SUPPORTED_SPLITS = {"train", "test"}
-
-AUXILIARY_TABLES = (
-    "bureau",
-    "previous_applications",
-    "other_tables",
-)
 
 
 # ============================================================
@@ -102,24 +98,46 @@ class FeaturePipeline:
         if not isinstance(self.config, dict):
             raise TypeError("Configuration must be a dictionary.")
 
+        # ----------------------------------------------------
+        # Configurable column names
+        # ----------------------------------------------------
+
+        data_config = self.config.get("data", {})
+
+        self.id_column = data_config.get(
+            "id_column",
+            DEFAULT_ID_COLUMN,
+        )
+
+        self.target_column = data_config.get(
+            "target_column",
+            DEFAULT_TARGET_COLUMN,
+        )
+
+        # ----------------------------------------------------
+        # Resolve project paths
+        # ----------------------------------------------------
+
         try:
+
             data_paths = self.config["paths"]["data"]
 
-            self.raw_dir = Path(data_paths["raw"])
+            self.raw_dir = self._resolve_path(data_paths["raw"])
 
-            self.features_dir = Path(data_paths["features"])
+            self.features_dir = self._resolve_path(data_paths["features"])
+
+            self.reports_dir = self._resolve_path(
+                self.config["paths"].get(
+                    "reports",
+                    "reports",
+                )
+            )
 
         except (KeyError, TypeError) as exc:
+
             raise KeyError(
                 "Configuration must contain paths.data.raw " "and paths.data.features."
             ) from exc
-
-        self.reports_dir = Path(
-            self.config["paths"].get(
-                "reports",
-                "reports",
-            )
-        )
 
         self.features_dir.mkdir(
             parents=True,
@@ -131,7 +149,10 @@ class FeaturePipeline:
             exist_ok=True,
         )
 
-        # Cached auxiliary features.
+        # ----------------------------------------------------
+        # Auxiliary feature cache
+        # ----------------------------------------------------
+
         self._bureau_feat: Optional[pd.DataFrame] = None
 
         self._prev_feat: Optional[pd.DataFrame] = None
@@ -144,18 +165,49 @@ class FeaturePipeline:
 
         logger.info("FeaturePipeline initialized.")
 
-        logger.info("Raw data directory: %s", self.raw_dir)
+        logger.info(
+            "Project root: %s",
+            PROJECT_ROOT,
+        )
 
-        logger.info("Features directory: %s", self.features_dir)
+        logger.info(
+            "Raw directory: %s",
+            self.raw_dir,
+        )
 
-        logger.info("Reports directory: %s", self.reports_dir)
+        logger.info(
+            "Features directory: %s",
+            self.features_dir,
+        )
+
+        logger.info(
+            "Reports directory: %s",
+            self.reports_dir,
+        )
 
     # ========================================================
-    # GENERAL VALIDATION
+    # PATH HELPERS
     # ========================================================
 
     @staticmethod
+    def _resolve_path(
+        path: str | Path,
+    ) -> Path:
+        """Resolve a path relative to the project root."""
+
+        path = Path(path)
+
+        if path.is_absolute():
+            return path.resolve()
+
+        return (PROJECT_ROOT / path).resolve()
+
+    # ========================================================
+    # DATAFRAME VALIDATION
+    # ========================================================
+
     def _validate_dataframe(
+        self,
         df: pd.DataFrame,
         name: str,
     ) -> None:
@@ -173,64 +225,92 @@ class FeaturePipeline:
 
             raise ValueError(f"{name} contains duplicate columns: {duplicates}")
 
-        if ID_COLUMN not in df.columns:
-            raise ValueError(f"{name} does not contain {ID_COLUMN}.")
+        if self.id_column not in df.columns:
+            raise ValueError(f"{name} does not contain {self.id_column}.")
 
-        if df[ID_COLUMN].isna().any():
+        if df[self.id_column].isna().any():
             raise ValueError(f"{name} contains missing applicant IDs.")
 
-    @staticmethod
+    # ========================================================
+    # ID NORMALIZATION
+    # ========================================================
+
     def _normalize_ids(
+        self,
         df: pd.DataFrame,
         name: str,
     ) -> pd.DataFrame:
         """
-        Normalize applicant IDs to int64.
-
-        This prevents merge failures caused by different
-        integer widths or numeric string representations.
+        Normalize applicant IDs to int64 without using
+        float64 as an intermediate representation.
         """
 
         df = df.copy()
 
         numeric_ids = pd.to_numeric(
-            df[ID_COLUMN],
+            df[self.id_column],
             errors="coerce",
         )
 
         if numeric_ids.isna().any():
             raise ValueError(f"{name} contains non-numeric applicant IDs.")
 
-        values = numeric_ids.to_numpy(dtype=np.float64)
-
-        if not np.isfinite(values).all():
-            raise ValueError(f"{name} contains infinite applicant IDs.")
-
-        if not np.equal(values, np.floor(values)).all():
-            raise ValueError(f"{name} contains non-integer applicant IDs.")
-
         int64_info = np.iinfo(np.int64)
 
-        if (values < int64_info.min).any() or (values > int64_info.max).any():
-            raise ValueError(f"{name} contains applicant IDs outside int64 range.")
+        normalized_ids = []
 
-        df[ID_COLUMN] = numeric_ids.astype("int64")
+        for value in numeric_ids:
+
+            # Convert each value to an integer only after
+            # checking that it is finite and integral.
+            if pd.isna(value):
+                raise ValueError(f"{name} contains missing applicant IDs.")
+
+            if isinstance(value, (float, np.floating)):
+
+                if not np.isfinite(value):
+                    raise ValueError(f"{name} contains infinite applicant IDs.")
+
+                if not value.is_integer():
+                    raise ValueError(f"{name} contains non-integer applicant IDs.")
+
+            integer_value = int(value)
+
+            if not (int64_info.min <= integer_value <= int64_info.max):
+                raise ValueError(f"{name} contains applicant IDs outside int64 range.")
+
+            normalized_ids.append(integer_value)
+
+        df[self.id_column] = pd.Series(
+            normalized_ids,
+            index=df.index,
+            dtype="int64",
+        )
 
         return df
 
-    @staticmethod
+    # ========================================================
+    # UNIQUE ID VALIDATION
+    # ========================================================
+
     def _validate_unique_ids(
+        self,
         df: pd.DataFrame,
         name: str,
     ) -> None:
         """Ensure one row per applicant."""
 
-        duplicate_count = int(df[ID_COLUMN].duplicated().sum())
+        duplicate_count = int(df[self.id_column].duplicated().sum())
 
         if duplicate_count:
+
             raise ValueError(
                 f"{name} contains {duplicate_count:,} " "duplicate applicant IDs."
             )
+
+    # ========================================================
+    # NUMERIC FEATURE VALIDATION
+    # ========================================================
 
     @staticmethod
     def _validate_numeric_features(
@@ -240,8 +320,8 @@ class FeaturePipeline:
         """
         Detect infinite values in numeric columns.
 
-        Missing values are allowed because they are
-        common in the Home Credit dataset.
+        Missing values are allowed because they are common
+        in the Home Credit dataset.
         """
 
         numeric_df = df.select_dtypes(include=[np.number])
@@ -257,33 +337,51 @@ class FeaturePipeline:
         infinite_count = int(np.isinf(values).sum())
 
         if infinite_count:
+
             raise ValueError(
                 f"{name} contains {infinite_count:,} " "infinite numeric values."
             )
 
-    @staticmethod
+    # ========================================================
+    # TARGET VALIDATION
+    # ========================================================
+
     def _validate_target(
+        self,
         df: pd.DataFrame,
     ) -> None:
         """Validate binary target values in training data."""
 
-        if TARGET_COLUMN not in df.columns:
-            raise ValueError(f"Training dataset is missing {TARGET_COLUMN}.")
+        if self.target_column not in df.columns:
 
-        target = df[TARGET_COLUMN]
+            raise ValueError(f"Training dataset is missing {self.target_column}.")
+
+        target = df[self.target_column]
 
         if target.isna().any():
+
             raise ValueError("Training target contains missing values.")
 
-        invalid_values = set(target.unique()) - {0, 1}
+        numeric_target = pd.to_numeric(
+            target,
+            errors="coerce",
+        )
+
+        if numeric_target.isna().any():
+
+            raise ValueError("Training target contains non-numeric values.")
+
+        invalid_values = set(numeric_target.unique()) - {0, 1}
 
         if invalid_values:
+
             raise ValueError(
                 "Target must contain only binary values 0 and 1. "
                 f"Found: {list(invalid_values)[:10]}"
             )
 
-        if target.nunique() != 2:
+        if numeric_target.nunique() != 2:
+
             raise ValueError("Training target must contain both classes: 0 and 1.")
 
     # ========================================================
@@ -298,8 +396,8 @@ class FeaturePipeline:
         """
         Validate aggregated auxiliary features.
 
-        Each auxiliary DataFrame must have exactly one
-        row per applicant.
+        Each auxiliary DataFrame must contain exactly
+        one row per applicant.
         """
 
         self._validate_dataframe(
@@ -398,7 +496,7 @@ class FeaturePipeline:
             )
 
             # ------------------------------------------------
-            # 3. POS, Installments and Credit Card
+            # 3. POS, installments and credit card
             # ------------------------------------------------
 
             console.print(
@@ -454,7 +552,6 @@ class FeaturePipeline:
 
         except Exception:
 
-            # Clear partially generated caches.
             self._bureau_feat = None
 
             self._prev_feat = None
@@ -488,13 +585,15 @@ class FeaturePipeline:
         for table_name, feature_df in feature_tables.items():
 
             if feature_df is None:
+
                 raise RuntimeError(f"{table_name} features have not been built.")
 
-            auxiliary_columns = set(feature_df.columns) - {ID_COLUMN}
+            auxiliary_columns = set(feature_df.columns) - {self.id_column}
 
             overlapping = existing_columns & auxiliary_columns
 
             if overlapping:
+
                 raise ValueError(
                     f"Feature name collision in {table_name}: " f"{sorted(overlapping)}"
                 )
@@ -517,7 +616,7 @@ class FeaturePipeline:
 
         original_rows = len(main_df)
 
-        original_ids = main_df[ID_COLUMN].to_numpy(copy=True)
+        original_ids = main_df[self.id_column].to_numpy(copy=True)
 
         self._check_feature_overlaps(main_df)
 
@@ -530,33 +629,37 @@ class FeaturePipeline:
         for table_name, feature_df in feature_tables:
 
             if feature_df is None:
+
                 raise RuntimeError(f"{table_name} features are unavailable.")
 
-            console.print(f"\n[cyan]Merging {table_name}...[/cyan]")
+            logger.info(
+                "Merging %s features.",
+                table_name,
+            )
 
             main_df = main_df.merge(
                 feature_df,
-                on=ID_COLUMN,
+                on=self.id_column,
                 how="left",
                 sort=False,
-                validate="many_to_one",
+                validate="one_to_one",
             )
 
             if len(main_df) != original_rows:
+
                 raise RuntimeError(
                     f"Row count changed after merging {table_name}. "
                     f"Expected {original_rows}, got {len(main_df)}."
                 )
 
             if not np.array_equal(
-                main_df[ID_COLUMN].to_numpy(),
+                main_df[self.id_column].to_numpy(),
                 original_ids,
             ):
+
                 raise RuntimeError(
                     f"Applicant ordering changed after merging {table_name}."
                 )
-
-            console.print(f"   Resulting shape: {main_df.shape}")
 
         return main_df
 
@@ -575,6 +678,7 @@ class FeaturePipeline:
         split = str(split).strip().lower()
 
         if split not in SUPPORTED_SPLITS:
+
             raise ValueError(
                 f"Invalid split '{split}'. "
                 f"Supported values: {sorted(SUPPORTED_SPLITS)}"
@@ -604,7 +708,8 @@ class FeaturePipeline:
 
             df = load_test(self.config)
 
-            if TARGET_COLUMN in df.columns:
+            if self.target_column in df.columns:
+
                 raise ValueError("Test dataset unexpectedly contains TARGET.")
 
         self._validate_dataframe(
@@ -624,7 +729,7 @@ class FeaturePipeline:
 
         original_rows = len(df)
 
-        original_ids = df[ID_COLUMN].to_numpy(copy=True)
+        original_ids = df[self.id_column].to_numpy(copy=True)
 
         console.print(f"   Original shape: {df.shape}")
 
@@ -655,15 +760,17 @@ class FeaturePipeline:
         )
 
         if len(df) != original_rows:
+
             raise RuntimeError(
                 "Application feature engineering changed "
                 "the number of applicant rows."
             )
 
         if not np.array_equal(
-            df[ID_COLUMN].to_numpy(),
+            df[self.id_column].to_numpy(),
             original_ids,
         ):
+
             raise RuntimeError(
                 "Application feature engineering changed applicant ordering."
             )
@@ -686,8 +793,6 @@ class FeaturePipeline:
         # Final validation
         # ------------------------------------------------
 
-        console.print("\n[cyan]Validating final feature matrix...[/cyan]")
-
         self._validate_dataframe(
             df,
             f"{split} final features",
@@ -699,11 +804,13 @@ class FeaturePipeline:
         )
 
         if len(df) != original_rows:
+
             raise RuntimeError(
                 "Final dataset row count differs from " "original application data."
             )
 
         if split == "train":
+
             self._validate_target(df)
 
         self._validate_numeric_features(
@@ -729,11 +836,11 @@ class FeaturePipeline:
             else 0.0
         )
 
+        elapsed = time.time() - start_time
+
         # ------------------------------------------------
         # Summary
         # ------------------------------------------------
-
-        elapsed = time.time() - start_time
 
         console.print("\n" + "-" * 70)
 
@@ -743,7 +850,7 @@ class FeaturePipeline:
 
         console.print(f"Rows: {len(df):,}")
 
-        console.print(f"Features: {df.shape[1]:,}")
+        console.print(f"Columns: {df.shape[1]:,}")
 
         console.print(f"Memory before optimization: {memory_before:.2f} MB")
 
@@ -771,6 +878,7 @@ class FeaturePipeline:
     def _align_train_test_schema(
         df_train: pd.DataFrame,
         df_test: pd.DataFrame,
+        target_column: str = DEFAULT_TARGET_COLUMN,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """
         Ensure train and test have identical feature columns
@@ -783,8 +891,16 @@ class FeaturePipeline:
 
         df_test = df_test.copy()
 
+        if target_column not in df_train.columns:
+
+            raise ValueError(f"Training dataset is missing {target_column}.")
+
+        if target_column in df_test.columns:
+
+            raise ValueError(f"Test dataset unexpectedly contains {target_column}.")
+
         train_features = [
-            column for column in df_train.columns if column != TARGET_COLUMN
+            column for column in df_train.columns if column != target_column
         ]
 
         test_features = df_test.columns.tolist()
@@ -798,6 +914,7 @@ class FeaturePipeline:
         test_only = sorted(test_set - train_set)
 
         if train_only or test_only:
+
             raise ValueError(
                 "Train/test feature schema mismatch. "
                 f"Train-only: {train_only[:20]}; "
@@ -865,15 +982,14 @@ class FeaturePipeline:
             test_dtype = df_test[column].dtype
 
             if train_dtype != test_dtype:
+
                 raise TypeError(
                     f"Train/test dtype mismatch for '{column}': "
                     f"train={train_dtype}, test={test_dtype}"
                 )
 
-        logger.info("Train/test feature schema successfully aligned.")
-
         logger.info(
-            "Total model features: %s",
+            "Train/test schema successfully aligned. " "Features: %s",
             len(train_features),
         )
 
@@ -887,11 +1003,12 @@ class FeaturePipeline:
     def _save_parquet(
         df: pd.DataFrame,
         path: Path,
+        id_column: str = DEFAULT_ID_COLUMN,
     ) -> None:
         """
         Save DataFrame to Parquet using a temporary file.
 
-        Destination is replaced only after successful writing.
+        The destination is replaced only after successful writing.
         """
 
         path.parent.mkdir(
@@ -909,11 +1026,15 @@ class FeaturePipeline:
                 compression="snappy",
             )
 
-            # Confirm that the file can be read.
-            pd.read_parquet(
+            # Verify the generated Parquet file.
+            verification = pd.read_parquet(
                 temporary_path,
-                columns=[ID_COLUMN],
+                columns=[id_column],
             )
+
+            if len(verification) != len(df):
+
+                raise RuntimeError("Parquet verification failed: row count mismatch.")
 
             temporary_path.replace(path)
 
@@ -947,19 +1068,16 @@ class FeaturePipeline:
         df_train: pd.DataFrame,
         df_test: pd.DataFrame,
     ) -> dict[str, Any]:
-        """
-        Generate feature schema metadata.
-
-        TARGET is excluded from model feature comparison.
-        """
+        """Generate feature schema metadata."""
 
         train_features = [
-            column for column in df_train.columns if column != TARGET_COLUMN
+            column for column in df_train.columns if column != self.target_column
         ]
 
         test_features = df_test.columns.tolist()
 
         if train_features != test_features:
+
             raise ValueError("Train/test feature columns or ordering do not match.")
 
         categorical_columns = (
@@ -985,8 +1103,8 @@ class FeaturePipeline:
             "n_train_columns": int(df_train.shape[1]),
             "n_test_columns": int(df_test.shape[1]),
             "n_features": int(len(train_features)),
-            "id_column": ID_COLUMN,
-            "target_column": TARGET_COLUMN,
+            "id_column": self.id_column,
+            "target_column": self.target_column,
             "feature_columns": train_features,
             "feature_dtypes": {
                 column: str(df_train[column].dtype) for column in train_features
@@ -1051,7 +1169,7 @@ class FeaturePipeline:
         """
         Build train and test features.
 
-        Align schemas, validate, and save both datasets.
+        Align schemas, validate and save both datasets.
         """
 
         console.print(
@@ -1082,6 +1200,7 @@ class FeaturePipeline:
         df_train, df_test = self._align_train_test_schema(
             df_train,
             df_test,
+            target_column=self.target_column,
         )
 
         # ------------------------------------------------
@@ -1122,20 +1241,18 @@ class FeaturePipeline:
         self._save_parquet(
             df_train,
             train_path,
+            self.id_column,
         )
 
         self._save_parquet(
             df_test,
             test_path,
+            self.id_column,
         )
 
         train_size_mb = train_path.stat().st_size / (1024**2)
 
         test_size_mb = test_path.stat().st_size / (1024**2)
-
-        console.print(f"\n[green]Training data saved: {train_path}[/green]")
-
-        console.print(f"[green]Test data saved: {test_path}[/green]")
 
         # ------------------------------------------------
         # Summary
@@ -1209,7 +1326,7 @@ class FeaturePipeline:
 
 
 def main() -> None:
-    """Run complete feature engineering pipeline."""
+    """Run the complete feature engineering pipeline."""
 
     pipeline = FeaturePipeline()
 
@@ -1217,4 +1334,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+
     main()

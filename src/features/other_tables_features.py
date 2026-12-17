@@ -3,6 +3,9 @@ Feature engineering for POS_CASH, installments_payments,
 and credit_card_balance tables.
 
 Creates customer-level aggregated features.
+
+Output:
+    One row per SK_ID_CURR.
 """
 
 from __future__ import annotations
@@ -14,6 +17,10 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
+
+# =========================================================
+# REQUIRED COLUMNS
+# =========================================================
 
 POS_REQUIRED_COLUMNS = {
     "SK_ID_CURR",
@@ -50,18 +57,29 @@ CC_REQUIRED_COLUMNS = {
 }
 
 
+# =========================================================
+# GENERAL HELPERS
+# =========================================================
+
+
 def _validate_input(
     df: pd.DataFrame,
     required_columns: set[str],
     table_name: str,
 ) -> None:
-    """Validate input DataFrame and required columns."""
+    """Validate input DataFrame structure and identifiers."""
 
     if not isinstance(df, pd.DataFrame):
         raise TypeError(f"{table_name} must be a pandas DataFrame.")
 
     if df.empty:
         raise ValueError(f"{table_name} DataFrame is empty.")
+
+    if df.columns.duplicated().any():
+
+        duplicates = df.columns[df.columns.duplicated()].tolist()
+
+        raise ValueError(f"{table_name} contains duplicate columns: {duplicates}")
 
     missing_columns = required_columns - set(df.columns)
 
@@ -70,11 +88,26 @@ def _validate_input(
             f"{table_name} is missing required columns: " f"{sorted(missing_columns)}"
         )
 
-    if df["SK_ID_CURR"].isna().any():
-        raise ValueError(f"{table_name} contains missing SK_ID_CURR values.")
+    for column in ["SK_ID_CURR", "SK_ID_PREV"]:
 
-    if df["SK_ID_PREV"].isna().any():
-        raise ValueError(f"{table_name} contains missing SK_ID_PREV values.")
+        if df[column].isna().any():
+            raise ValueError(f"{table_name} contains missing {column} values.")
+
+        numeric_ids = pd.to_numeric(
+            df[column],
+            errors="coerce",
+        )
+
+        if numeric_ids.isna().any():
+            raise ValueError(f"{table_name} contains non-numeric {column} values.")
+
+        values = numeric_ids.to_numpy(dtype=np.float64)
+
+        if not np.isfinite(values).all():
+            raise ValueError(f"{table_name} contains infinite {column} values.")
+
+        if not np.equal(values, np.floor(values)).all():
+            raise ValueError(f"{table_name} contains non-integer {column} values.")
 
 
 def _safe_ratio(
@@ -83,12 +116,22 @@ def _safe_ratio(
 ) -> pd.Series:
     """Calculate ratios safely, preserving undefined values as NaN."""
 
-    numerator = pd.to_numeric(numerator, errors="coerce")
-    denominator = pd.to_numeric(denominator, errors="coerce")
+    numerator = pd.to_numeric(
+        numerator,
+        errors="coerce",
+    )
 
-    result = numerator / denominator.replace(0, np.nan)
+    denominator = pd.to_numeric(
+        denominator,
+        errors="coerce",
+    )
 
-    return result.replace([np.inf, -np.inf], np.nan)
+    result = numerator.div(denominator.where(denominator.ne(0)))
+
+    return result.replace(
+        [np.inf, -np.inf],
+        np.nan,
+    )
 
 
 def _convert_numeric(
@@ -98,10 +141,24 @@ def _convert_numeric(
     """Convert selected columns to numeric values."""
 
     for column in columns:
+
         df[column] = pd.to_numeric(
             df[column],
             errors="coerce",
         )
+
+        df[column] = df[column].replace(
+            [np.inf, -np.inf],
+            np.nan,
+        )
+
+
+def _normalize_status(
+    series: pd.Series,
+) -> pd.Series:
+    """Normalize categorical contract statuses."""
+
+    return series.astype("string").str.strip().str.lower()
 
 
 def _finalize_features(
@@ -109,6 +166,12 @@ def _finalize_features(
     table_name: str,
 ) -> pd.DataFrame:
     """Validate and clean customer-level features."""
+
+    if df.empty:
+        raise ValueError(f"{table_name} produced an empty feature DataFrame.")
+
+    if df["SK_ID_CURR"].isna().any():
+        raise RuntimeError(f"{table_name} contains missing SK_ID_CURR values.")
 
     if df["SK_ID_CURR"].duplicated().any():
         raise RuntimeError(f"{table_name} contains duplicate SK_ID_CURR values.")
@@ -123,9 +186,9 @@ def _finalize_features(
     return df
 
 
-# ============================================================
+# =========================================================
 # 1. POS CASH FEATURES
-# ============================================================
+# =========================================================
 
 
 def create_pos_cash_features(
@@ -143,7 +206,14 @@ def create_pos_cash_features(
 
     pos = pos.copy()
 
-    logger.info("POS_CASH raw shape: %s", pos.shape)
+    logger.info(
+        "POS_CASH raw shape: %s",
+        pos.shape,
+    )
+
+    # -----------------------------------------------------
+    # Numeric conversion
+    # -----------------------------------------------------
 
     numeric_columns = [
         "SK_DPD",
@@ -153,33 +223,36 @@ def create_pos_cash_features(
         "CNT_INSTALMENT_FUTURE",
     ]
 
-    _convert_numeric(pos, numeric_columns)
+    _convert_numeric(
+        pos,
+        numeric_columns,
+    )
 
-    # --------------------------------------------------
-    # Delinquency features
-    # --------------------------------------------------
+    # -----------------------------------------------------
+    # Normalize contract status
+    # -----------------------------------------------------
 
-    pos["IS_DPD"] = pos["SK_DPD"].gt(0).astype("int8")
+    status = _normalize_status(pos["NAME_CONTRACT_STATUS"])
 
-    pos["IS_SEVERE_DPD"] = pos["SK_DPD"].gt(30).astype("int8")
+    pos["IS_COMPLETED"] = (status == "completed").astype("int8")
 
-    pos["IS_DPD_OBSERVED"] = pos["SK_DPD"].notna().astype("int8")
+    pos["IS_ACTIVE"] = (status == "active").astype("int8")
 
-    # --------------------------------------------------
-    # Contract status
-    # --------------------------------------------------
+    pos["IS_SIGNED"] = (status == "signed").astype("int8")
 
-    status = pos["NAME_CONTRACT_STATUS"]
+    # -----------------------------------------------------
+    # Delinquency indicators
+    # -----------------------------------------------------
 
-    pos["IS_COMPLETED"] = status.eq("Completed").astype("int8")
+    pos["IS_DPD_OBSERVED"] = (pos["SK_DPD"].notna()).astype("int8")
 
-    pos["IS_ACTIVE"] = status.eq("Active").astype("int8")
+    pos["IS_DPD"] = (pos["SK_DPD"] > 0).fillna(False).astype("int8")
 
-    pos["IS_SIGNED"] = status.eq("Signed").astype("int8")
+    pos["IS_SEVERE_DPD"] = (pos["SK_DPD"] > 30).fillna(False).astype("int8")
 
-    # --------------------------------------------------
+    # -----------------------------------------------------
     # Installment progress
-    # --------------------------------------------------
+    # -----------------------------------------------------
 
     pos["INSTALMENT_COMPLETED"] = pos["CNT_INSTALMENT"] - pos["CNT_INSTALMENT_FUTURE"]
 
@@ -188,42 +261,43 @@ def create_pos_cash_features(
         pos["CNT_INSTALMENT"],
     )
 
-    # --------------------------------------------------
+    # -----------------------------------------------------
     # Customer-level aggregation
-    # --------------------------------------------------
+    # -----------------------------------------------------
 
-    pos_agg = (
-        pos.groupby("SK_ID_CURR", observed=True)
-        .agg(
-            POS_COUNT=("SK_ID_PREV", "count"),
-            POS_DPD_COUNT=("IS_DPD", "sum"),
-            POS_SEVERE_DPD_COUNT=("IS_SEVERE_DPD", "sum"),
-            POS_DPD_OBSERVED_COUNT=("IS_DPD_OBSERVED", "sum"),
-            POS_COMPLETED_COUNT=("IS_COMPLETED", "sum"),
-            POS_ACTIVE_COUNT=("IS_ACTIVE", "sum"),
-            POS_SIGNED_COUNT=("IS_SIGNED", "sum"),
-            POS_DPD_MEAN=("SK_DPD", "mean"),
-            POS_DPD_MAX=("SK_DPD", "max"),
-            POS_DPD_DEF_MEAN=("SK_DPD_DEF", "mean"),
-            POS_DPD_DEF_MAX=("SK_DPD_DEF", "max"),
-            POS_MONTHS_MEAN=("MONTHS_BALANCE", "mean"),
-            POS_MONTHS_MIN=("MONTHS_BALANCE", "min"),
-            POS_CNT_INSTALMENT_MEAN=("CNT_INSTALMENT", "mean"),
-            POS_CNT_INSTALMENT_FUTURE_MEAN=(
-                "CNT_INSTALMENT_FUTURE",
-                "mean",
-            ),
-            POS_INSTALMENT_COMPLETION_MEAN=(
-                "INSTALMENT_COMPLETION_RATIO",
-                "mean",
-            ),
-        )
-        .reset_index()
+    grouped = pos.groupby(
+        "SK_ID_CURR",
+        observed=True,
     )
 
-    # --------------------------------------------------
+    pos_agg = grouped.agg(
+        POS_COUNT=("SK_ID_PREV", "count"),
+        POS_DPD_COUNT=("IS_DPD", "sum"),
+        POS_SEVERE_DPD_COUNT=("IS_SEVERE_DPD", "sum"),
+        POS_DPD_OBSERVED_COUNT=("IS_DPD_OBSERVED", "sum"),
+        POS_COMPLETED_COUNT=("IS_COMPLETED", "sum"),
+        POS_ACTIVE_COUNT=("IS_ACTIVE", "sum"),
+        POS_SIGNED_COUNT=("IS_SIGNED", "sum"),
+        POS_DPD_MEAN=("SK_DPD", "mean"),
+        POS_DPD_MAX=("SK_DPD", "max"),
+        POS_DPD_DEF_MEAN=("SK_DPD_DEF", "mean"),
+        POS_DPD_DEF_MAX=("SK_DPD_DEF", "max"),
+        POS_MONTHS_MEAN=("MONTHS_BALANCE", "mean"),
+        POS_MONTHS_MIN=("MONTHS_BALANCE", "min"),
+        POS_CNT_INSTALMENT_MEAN=("CNT_INSTALMENT", "mean"),
+        POS_CNT_INSTALMENT_FUTURE_MEAN=(
+            "CNT_INSTALMENT_FUTURE",
+            "mean",
+        ),
+        POS_INSTALMENT_COMPLETION_MEAN=(
+            "INSTALMENT_COMPLETION_RATIO",
+            "mean",
+        ),
+    ).reset_index()
+
+    # -----------------------------------------------------
     # Derived features
-    # --------------------------------------------------
+    # -----------------------------------------------------
 
     pos_agg["POS_DPD_RATIO"] = _safe_ratio(
         pos_agg["POS_DPD_COUNT"],
@@ -250,14 +324,17 @@ def create_pos_cash_features(
         "POS_CASH features",
     )
 
-    logger.info("POS_CASH features shape: %s", pos_agg.shape)
+    logger.info(
+        "POS_CASH features shape: %s",
+        pos_agg.shape,
+    )
 
     return pos_agg
 
 
-# ============================================================
+# =========================================================
 # 2. INSTALLMENT FEATURES
-# ============================================================
+# =========================================================
 
 
 def create_installments_features(
@@ -275,11 +352,14 @@ def create_installments_features(
 
     inst = inst.copy()
 
-    logger.info("Installments raw shape: %s", inst.shape)
+    logger.info(
+        "Installments raw shape: %s",
+        inst.shape,
+    )
 
-    # --------------------------------------------------
+    # -----------------------------------------------------
     # Numeric conversion
-    # --------------------------------------------------
+    # -----------------------------------------------------
 
     numeric_columns = [
         "AMT_PAYMENT",
@@ -288,11 +368,14 @@ def create_installments_features(
         "DAYS_INSTALMENT",
     ]
 
-    _convert_numeric(inst, numeric_columns)
+    _convert_numeric(
+        inst,
+        numeric_columns,
+    )
 
-    # --------------------------------------------------
+    # -----------------------------------------------------
     # Payment differences and ratios
-    # --------------------------------------------------
+    # -----------------------------------------------------
 
     inst["PAYMENT_DIFF"] = inst["AMT_PAYMENT"] - inst["AMT_INSTALMENT"]
 
@@ -304,68 +387,75 @@ def create_installments_features(
     # Positive difference means payment was late.
     inst["DAYS_DIFF"] = inst["DAYS_ENTRY_PAYMENT"] - inst["DAYS_INSTALMENT"]
 
-    # --------------------------------------------------
+    # -----------------------------------------------------
     # Payment behaviour indicators
-    # --------------------------------------------------
+    # -----------------------------------------------------
 
-    inst["IS_LATE"] = inst["DAYS_DIFF"].gt(0).astype("int8")
+    inst["IS_PAYMENT_OBSERVED"] = (inst["DAYS_DIFF"].notna()).astype("int8")
 
-    inst["IS_SEVERE_LATE"] = inst["DAYS_DIFF"].gt(30).astype("int8")
+    inst["IS_AMOUNT_OBSERVED"] = (inst["PAYMENT_DIFF"].notna()).astype("int8")
 
-    inst["IS_EARLY"] = inst["DAYS_DIFF"].lt(0).astype("int8")
+    # Missing dates must not count as on-time payments.
+    inst["IS_LATE"] = (inst["DAYS_DIFF"] > 0).fillna(False).astype("int8")
 
-    inst["IS_UNDERPAID"] = inst["PAYMENT_DIFF"].lt(0).astype("int8")
+    inst["IS_SEVERE_LATE"] = (inst["DAYS_DIFF"] > 30).fillna(False).astype("int8")
 
-    inst["IS_OVERPAID"] = inst["PAYMENT_DIFF"].gt(0).astype("int8")
+    inst["IS_EARLY"] = (inst["DAYS_DIFF"] < 0).fillna(False).astype("int8")
 
-    inst["IS_PAYMENT_OBSERVED"] = inst["DAYS_DIFF"].notna().astype("int8")
+    inst["IS_UNDERPAID"] = (inst["PAYMENT_DIFF"] < 0).fillna(False).astype("int8")
 
-    inst["IS_AMOUNT_OBSERVED"] = inst["PAYMENT_DIFF"].notna().astype("int8")
+    inst["IS_OVERPAID"] = (inst["PAYMENT_DIFF"] > 0).fillna(False).astype("int8")
 
-    # --------------------------------------------------
+    # -----------------------------------------------------
     # Customer-level aggregation
-    # --------------------------------------------------
+    # -----------------------------------------------------
 
-    inst_agg = (
-        inst.groupby("SK_ID_CURR", observed=True)
-        .agg(
-            INST_COUNT=("SK_ID_PREV", "count"),
-            INST_LATE_COUNT=("IS_LATE", "sum"),
-            INST_SEVERE_LATE_COUNT=("IS_SEVERE_LATE", "sum"),
-            INST_EARLY_COUNT=("IS_EARLY", "sum"),
-            INST_UNDERPAID_COUNT=("IS_UNDERPAID", "sum"),
-            INST_OVERPAID_COUNT=("IS_OVERPAID", "sum"),
-            INST_PAYMENT_OBSERVED_COUNT=(
-                "IS_PAYMENT_OBSERVED",
-                "sum",
-            ),
-            INST_AMOUNT_OBSERVED_COUNT=(
-                "IS_AMOUNT_OBSERVED",
-                "sum",
-            ),
-            INST_PAYMENT_DIFF_MEAN=("PAYMENT_DIFF", "mean"),
-            INST_PAYMENT_DIFF_MAX=("PAYMENT_DIFF", "max"),
-            INST_PAYMENT_DIFF_MIN=("PAYMENT_DIFF", "min"),
-            INST_PAYMENT_DIFF_SUM=("PAYMENT_DIFF", "sum"),
-            INST_PAYMENT_RATIO_MEAN=("PAYMENT_RATIO", "mean"),
-            INST_DAYS_DIFF_MEAN=("DAYS_DIFF", "mean"),
-            INST_DAYS_DIFF_MAX=("DAYS_DIFF", "max"),
-            INST_DAYS_DIFF_MIN=("DAYS_DIFF", "min"),
-            INST_AMT_INSTALMENT_MEAN=("AMT_INSTALMENT", "mean"),
-            INST_AMT_INSTALMENT_SUM=("AMT_INSTALMENT", "sum"),
-            INST_AMT_PAYMENT_MEAN=("AMT_PAYMENT", "mean"),
-            INST_AMT_PAYMENT_SUM=("AMT_PAYMENT", "sum"),
-        )
-        .reset_index()
+    grouped = inst.groupby(
+        "SK_ID_CURR",
+        observed=True,
     )
 
-    # --------------------------------------------------
-    # Derived features
-    # --------------------------------------------------
+    inst_agg = grouped.agg(
+        INST_COUNT=("SK_ID_PREV", "count"),
+        INST_LATE_COUNT=("IS_LATE", "sum"),
+        INST_SEVERE_LATE_COUNT=("IS_SEVERE_LATE", "sum"),
+        INST_EARLY_COUNT=("IS_EARLY", "sum"),
+        INST_UNDERPAID_COUNT=("IS_UNDERPAID", "sum"),
+        INST_OVERPAID_COUNT=("IS_OVERPAID", "sum"),
+        INST_PAYMENT_OBSERVED_COUNT=(
+            "IS_PAYMENT_OBSERVED",
+            "sum",
+        ),
+        INST_AMOUNT_OBSERVED_COUNT=(
+            "IS_AMOUNT_OBSERVED",
+            "sum",
+        ),
+        INST_PAYMENT_DIFF_MEAN=("PAYMENT_DIFF", "mean"),
+        INST_PAYMENT_DIFF_MAX=("PAYMENT_DIFF", "max"),
+        INST_PAYMENT_DIFF_MIN=("PAYMENT_DIFF", "min"),
+        INST_PAYMENT_DIFF_SUM=(
+            "PAYMENT_DIFF",
+            lambda x: x.sum(min_count=1),
+        ),
+        INST_PAYMENT_RATIO_MEAN=("PAYMENT_RATIO", "mean"),
+        INST_DAYS_DIFF_MEAN=("DAYS_DIFF", "mean"),
+        INST_DAYS_DIFF_MAX=("DAYS_DIFF", "max"),
+        INST_DAYS_DIFF_MIN=("DAYS_DIFF", "min"),
+        INST_AMT_INSTALMENT_MEAN=("AMT_INSTALMENT", "mean"),
+        INST_AMT_INSTALMENT_SUM=(
+            "AMT_INSTALMENT",
+            lambda x: x.sum(min_count=1),
+        ),
+        INST_AMT_PAYMENT_MEAN=("AMT_PAYMENT", "mean"),
+        INST_AMT_PAYMENT_SUM=(
+            "AMT_PAYMENT",
+            lambda x: x.sum(min_count=1),
+        ),
+    ).reset_index()
 
-    # Use observed payment records as the denominator.
-    # Missing payment dates should not automatically count as
-    # successful on-time payments.
+    # -----------------------------------------------------
+    # Derived features
+    # -----------------------------------------------------
 
     inst_agg["INST_LATE_RATIO"] = _safe_ratio(
         inst_agg["INST_LATE_COUNT"],
@@ -402,14 +492,17 @@ def create_installments_features(
         "Installments features",
     )
 
-    logger.info("Installments features shape: %s", inst_agg.shape)
+    logger.info(
+        "Installments features shape: %s",
+        inst_agg.shape,
+    )
 
     return inst_agg
 
 
-# ============================================================
+# =========================================================
 # 3. CREDIT CARD FEATURES
-# ============================================================
+# =========================================================
 
 
 def create_credit_card_features(
@@ -427,11 +520,14 @@ def create_credit_card_features(
 
     cc = cc.copy()
 
-    logger.info("Credit card raw shape: %s", cc.shape)
+    logger.info(
+        "Credit card raw shape: %s",
+        cc.shape,
+    )
 
-    # --------------------------------------------------
+    # -----------------------------------------------------
     # Numeric conversion
-    # --------------------------------------------------
+    # -----------------------------------------------------
 
     numeric_columns = [
         "SK_DPD",
@@ -444,23 +540,32 @@ def create_credit_card_features(
         "MONTHS_BALANCE",
     ]
 
-    _convert_numeric(cc, numeric_columns)
+    _convert_numeric(
+        cc,
+        numeric_columns,
+    )
 
-    # --------------------------------------------------
+    # -----------------------------------------------------
+    # Normalize status
+    # -----------------------------------------------------
+
+    status = _normalize_status(cc["NAME_CONTRACT_STATUS"])
+
+    cc["IS_ACTIVE"] = (status == "active").astype("int8")
+
+    # -----------------------------------------------------
     # Delinquency indicators
-    # --------------------------------------------------
+    # -----------------------------------------------------
 
-    cc["IS_DPD"] = cc["SK_DPD"].gt(0).astype("int8")
+    cc["IS_DPD_OBSERVED"] = (cc["SK_DPD"].notna()).astype("int8")
 
-    cc["IS_SEVERE_DPD"] = cc["SK_DPD"].gt(30).astype("int8")
+    cc["IS_DPD"] = (cc["SK_DPD"] > 0).fillna(False).astype("int8")
 
-    cc["IS_DPD_OBSERVED"] = cc["SK_DPD"].notna().astype("int8")
+    cc["IS_SEVERE_DPD"] = (cc["SK_DPD"] > 30).fillna(False).astype("int8")
 
-    cc["IS_ACTIVE"] = cc["NAME_CONTRACT_STATUS"].eq("Active").astype("int8")
-
-    # --------------------------------------------------
+    # -----------------------------------------------------
     # Credit utilization and payment ratios
-    # --------------------------------------------------
+    # -----------------------------------------------------
 
     cc["UTILIZATION_RATIO"] = _safe_ratio(
         cc["AMT_BALANCE"],
@@ -472,46 +577,56 @@ def create_credit_card_features(
         cc["AMT_INST_MIN_REGULARITY"],
     )
 
-    # --------------------------------------------------
+    # -----------------------------------------------------
     # Customer-level aggregation
-    # --------------------------------------------------
+    # -----------------------------------------------------
 
-    cc_agg = (
-        cc.groupby("SK_ID_CURR", observed=True)
-        .agg(
-            CC_COUNT=("SK_ID_PREV", "count"),
-            CC_DPD_COUNT=("IS_DPD", "sum"),
-            CC_SEVERE_DPD_COUNT=("IS_SEVERE_DPD", "sum"),
-            CC_DPD_OBSERVED_COUNT=("IS_DPD_OBSERVED", "sum"),
-            CC_ACTIVE_COUNT=("IS_ACTIVE", "sum"),
-            CC_DPD_MEAN=("SK_DPD", "mean"),
-            CC_DPD_MAX=("SK_DPD", "max"),
-            CC_DPD_DEF_MEAN=("SK_DPD_DEF", "mean"),
-            CC_BALANCE_MEAN=("AMT_BALANCE", "mean"),
-            CC_BALANCE_MAX=("AMT_BALANCE", "max"),
-            CC_BALANCE_SUM=("AMT_BALANCE", "sum"),
-            CC_LIMIT_MEAN=("AMT_CREDIT_LIMIT_ACTUAL", "mean"),
-            CC_LIMIT_MAX=("AMT_CREDIT_LIMIT_ACTUAL", "max"),
-            CC_UTILIZATION_MEAN=("UTILIZATION_RATIO", "mean"),
-            CC_UTILIZATION_MAX=("UTILIZATION_RATIO", "max"),
-            CC_DRAWINGS_MEAN=("AMT_DRAWINGS_CURRENT", "mean"),
-            CC_DRAWINGS_SUM=("AMT_DRAWINGS_CURRENT", "sum"),
-            CC_PAYMENT_MEAN=("AMT_PAYMENT_CURRENT", "mean"),
-            CC_PAYMENT_SUM=("AMT_PAYMENT_CURRENT", "sum"),
-            CC_MIN_PAYMENT_MEAN=("AMT_INST_MIN_REGULARITY", "mean"),
-            CC_PAYMENT_MIN_RATIO_MEAN=(
-                "PAYMENT_MIN_RATIO",
-                "mean",
-            ),
-            CC_MONTHS_MEAN=("MONTHS_BALANCE", "mean"),
-            CC_MONTHS_MIN=("MONTHS_BALANCE", "min"),
-        )
-        .reset_index()
+    grouped = cc.groupby(
+        "SK_ID_CURR",
+        observed=True,
     )
 
-    # --------------------------------------------------
+    cc_agg = grouped.agg(
+        CC_COUNT=("SK_ID_PREV", "count"),
+        CC_DPD_COUNT=("IS_DPD", "sum"),
+        CC_SEVERE_DPD_COUNT=("IS_SEVERE_DPD", "sum"),
+        CC_DPD_OBSERVED_COUNT=("IS_DPD_OBSERVED", "sum"),
+        CC_ACTIVE_COUNT=("IS_ACTIVE", "sum"),
+        CC_DPD_MEAN=("SK_DPD", "mean"),
+        CC_DPD_MAX=("SK_DPD", "max"),
+        CC_DPD_DEF_MEAN=("SK_DPD_DEF", "mean"),
+        CC_BALANCE_MEAN=("AMT_BALANCE", "mean"),
+        CC_BALANCE_MAX=("AMT_BALANCE", "max"),
+        CC_BALANCE_SUM=(
+            "AMT_BALANCE",
+            lambda x: x.sum(min_count=1),
+        ),
+        CC_LIMIT_MEAN=("AMT_CREDIT_LIMIT_ACTUAL", "mean"),
+        CC_LIMIT_MAX=("AMT_CREDIT_LIMIT_ACTUAL", "max"),
+        CC_UTILIZATION_MEAN=("UTILIZATION_RATIO", "mean"),
+        CC_UTILIZATION_MAX=("UTILIZATION_RATIO", "max"),
+        CC_DRAWINGS_MEAN=("AMT_DRAWINGS_CURRENT", "mean"),
+        CC_DRAWINGS_SUM=(
+            "AMT_DRAWINGS_CURRENT",
+            lambda x: x.sum(min_count=1),
+        ),
+        CC_PAYMENT_MEAN=("AMT_PAYMENT_CURRENT", "mean"),
+        CC_PAYMENT_SUM=(
+            "AMT_PAYMENT_CURRENT",
+            lambda x: x.sum(min_count=1),
+        ),
+        CC_MIN_PAYMENT_MEAN=("AMT_INST_MIN_REGULARITY", "mean"),
+        CC_PAYMENT_MIN_RATIO_MEAN=(
+            "PAYMENT_MIN_RATIO",
+            "mean",
+        ),
+        CC_MONTHS_MEAN=("MONTHS_BALANCE", "mean"),
+        CC_MONTHS_MIN=("MONTHS_BALANCE", "min"),
+    ).reset_index()
+
+    # -----------------------------------------------------
     # Derived features
-    # --------------------------------------------------
+    # -----------------------------------------------------
 
     cc_agg["CC_DPD_RATIO"] = _safe_ratio(
         cc_agg["CC_DPD_COUNT"],
@@ -522,9 +637,6 @@ def create_credit_card_features(
         cc_agg["CC_SEVERE_DPD_COUNT"],
         cc_agg["CC_DPD_OBSERVED_COUNT"],
     )
-
-    # Average monthly utilization is more meaningful than
-    # dividing cumulative balances by maximum credit limit.
 
     cc_agg["CC_UTILIZATION_AVG"] = cc_agg["CC_UTILIZATION_MEAN"]
 
@@ -543,14 +655,17 @@ def create_credit_card_features(
         "Credit card features",
     )
 
-    logger.info("Credit card features shape: %s", cc_agg.shape)
+    logger.info(
+        "Credit card features shape: %s",
+        cc_agg.shape,
+    )
 
     return cc_agg
 
 
-# ============================================================
+# =========================================================
 # 4. MASTER FUNCTION
-# ============================================================
+# =========================================================
 
 
 def create_other_tables_features(
@@ -561,9 +676,9 @@ def create_other_tables_features(
     """
     Create and merge customer-level features from:
 
-    - POS_CASH_balance
-    - installments_payments
-    - credit_card_balance
+        POS_CASH_balance
+        installments_payments
+        credit_card_balance
 
     Returns
     -------
@@ -583,11 +698,11 @@ def create_other_tables_features(
 
     cc_agg = create_credit_card_features(cc)
 
-    # --------------------------------------------------
-    # Merge customer-level feature tables
-    # --------------------------------------------------
+    # -----------------------------------------------------
+    # Merge feature tables
+    # -----------------------------------------------------
 
-    logger.info("Merging all three feature tables.")
+    logger.info("Merging POS, installment and credit card features.")
 
     merged = pos_agg.merge(
         inst_agg,
@@ -609,7 +724,7 @@ def create_other_tables_features(
     )
 
     logger.info(
-        "Final other tables feature shape: %s",
+        "Combined other tables feature shape: %s",
         merged.shape,
     )
 

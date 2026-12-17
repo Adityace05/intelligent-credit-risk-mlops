@@ -8,11 +8,10 @@ Features:
     - Out-of-fold predictions
     - Comprehensive model evaluation
     - Safe model persistence
-    - Metrics and reports
+    - Reproducible training metadata
 
 Note:
-    This is a baseline benchmarking pipeline.
-    Its saved model is the best-performing CV fold model,
+    The saved model is the best-performing CV fold model,
     not a final model retrained on the complete dataset.
 """
 
@@ -68,6 +67,8 @@ DEFAULT_N_FOLDS = 5
 
 MISSING_CATEGORY = "__MISSING__"
 
+EARLY_STOPPING_ROUNDS = 50
+
 
 # =========================================================
 # DIRECTORY MANAGEMENT
@@ -77,11 +78,11 @@ MISSING_CATEGORY = "__MISSING__"
 def ensure_directories() -> None:
     """Create required output directories."""
 
-    for directory in [
+    for directory in (
         MODELS_DIR,
         REPORTS_DIR,
         OOF_DIR,
-    ]:
+    ):
         directory.mkdir(
             parents=True,
             exist_ok=True,
@@ -99,9 +100,11 @@ def make_json_serializable(
     """Convert NumPy and other objects into JSON-compatible values."""
 
     if isinstance(value, dict):
+
         return {str(key): make_json_serializable(item) for key, item in value.items()}
 
     if isinstance(value, (list, tuple)):
+
         return [make_json_serializable(item) for item in value]
 
     if isinstance(value, np.ndarray):
@@ -111,6 +114,7 @@ def make_json_serializable(
         return int(value)
 
     if isinstance(value, np.floating):
+
         if not np.isfinite(value):
             return None
 
@@ -120,6 +124,7 @@ def make_json_serializable(
         return bool(value)
 
     if isinstance(value, float):
+
         if not np.isfinite(value):
             return None
 
@@ -130,6 +135,9 @@ def make_json_serializable(
 
     if value is pd.NA:
         return None
+
+    if isinstance(value, pd.Timestamp):
+        return value.isoformat()
 
     return value
 
@@ -150,6 +158,7 @@ def save_json(
     temporary_path = path.with_suffix(path.suffix + ".tmp")
 
     try:
+
         with temporary_path.open(
             "w",
             encoding="utf-8",
@@ -174,7 +183,7 @@ def save_json(
 
 
 # =========================================================
-# ATOMIC MODEL PERSISTENCE
+# MODEL PERSISTENCE
 # =========================================================
 
 
@@ -194,6 +203,7 @@ def save_model_atomically(
     temporary_path = path.with_name(f"{path.stem}.tmp{path.suffix}")
 
     try:
+
         joblib.dump(
             model,
             temporary_path,
@@ -223,12 +233,17 @@ def load_features(
     path = Path(path)
 
     if not path.is_absolute():
+
         path = PROJECT_ROOT / path
 
+    path = path.resolve()
+
     if not path.exists():
+
         raise FileNotFoundError(f"Feature file not found: {path}")
 
     if not path.is_file():
+
         raise ValueError(f"Expected a feature file, received: {path}")
 
     logger.info(
@@ -239,6 +254,7 @@ def load_features(
     df = pd.read_parquet(path)
 
     if df.empty:
+
         raise ValueError("Feature dataset is empty.")
 
     logger.info(
@@ -261,9 +277,11 @@ def validate_dataset(
     """Validate the dataset before model training."""
 
     if not isinstance(df, pd.DataFrame):
+
         raise TypeError("Expected a pandas DataFrame.")
 
     if df.empty:
+
         raise ValueError("Dataset cannot be empty.")
 
     if df.columns.duplicated().any():
@@ -273,29 +291,43 @@ def validate_dataset(
         raise ValueError(f"Duplicate columns detected: {duplicates}")
 
     if target_col not in df.columns:
+
         raise ValueError(f"Target column '{target_col}' is missing.")
 
     if df[target_col].isna().any():
+
         raise ValueError("Target column contains missing values.")
 
-    unique_targets = set(df[target_col].unique())
+    target = pd.to_numeric(
+        df[target_col],
+        errors="coerce",
+    )
 
-    if unique_targets != {0, 1}:
-        raise ValueError(
-            "Target must contain both 0 and 1. " f"Found: {unique_targets}"
-        )
+    if target.isna().any():
+
+        raise ValueError("Target contains non-numeric values.")
+
+    if not target.isin([0, 1]).all():
+
+        raise ValueError("Target must contain only binary labels 0 and 1.")
+
+    if target.nunique() != 2:
+
+        raise ValueError("Both target classes must be present.")
 
     if ID_COLUMN in df.columns:
 
         if df[ID_COLUMN].isna().any():
+
             raise ValueError(f"{ID_COLUMN} contains missing values.")
 
         if df[ID_COLUMN].duplicated().any():
+
             raise ValueError(f"Duplicate applicant IDs found in {ID_COLUMN}.")
 
     logger.info(
         "Dataset validation successful. Positive rate: %.4f",
-        df[target_col].mean(),
+        target.mean(),
     )
 
 
@@ -325,6 +357,7 @@ def prepare_data(
     y = df[target_col].to_numpy(dtype=np.int32)
 
     if X.empty:
+
         raise ValueError("No features available for training.")
 
     if X.isna().all().any():
@@ -343,6 +376,7 @@ def prepare_data(
         )
 
         if np.isinf(numeric_values).any():
+
             raise ValueError("Feature matrix contains infinite values.")
 
     logger.info(
@@ -376,32 +410,44 @@ def validate_training_inputs(
     """Validate features, target and CV configuration."""
 
     if not isinstance(X, pd.DataFrame):
+
         raise TypeError("X must be a pandas DataFrame.")
 
     if X.empty:
+
         raise ValueError("Feature matrix cannot be empty.")
 
     if X.columns.duplicated().any():
+
         raise ValueError("Duplicate feature columns detected.")
+
+    if not isinstance(n_folds, (int, np.integer)):
+
+        raise TypeError("n_folds must be an integer.")
+
+    if n_folds < 2:
+
+        raise ValueError("At least two folds are required.")
 
     y = np.asarray(y)
 
     if y.ndim != 1:
+
         raise ValueError("Target must be one-dimensional.")
 
     if len(X) != len(y):
+
         raise ValueError("Feature and target lengths do not match.")
 
     if pd.isna(y).any():
+
         raise ValueError("Target contains missing values.")
 
     if not np.isin(y, [0, 1]).all():
+
         raise ValueError("Target must contain only binary labels 0 and 1.")
 
     y = y.astype(np.int32)
-
-    if n_folds < 2:
-        raise ValueError("At least two folds are required.")
 
     class_counts = np.bincount(
         y,
@@ -409,6 +455,7 @@ def validate_training_inputs(
     )
 
     if class_counts.min() < n_folds:
+
         raise ValueError(
             "Each target class must contain at least "
             f"{n_folds} samples. "
@@ -431,6 +478,7 @@ def validate_training_inputs(
         )
 
         if np.isinf(values).any():
+
             raise ValueError("Feature matrix contains infinite values.")
 
     return y
@@ -449,6 +497,10 @@ def prepare_categorical_features(
 
     Missing categorical values receive a consistent token.
     """
+
+    if not isinstance(X, pd.DataFrame):
+
+        raise TypeError("X must be a pandas DataFrame.")
 
     X = X.copy()
 
@@ -541,10 +593,6 @@ def train_baseline_cv(
     print(f"Samples: {len(X):,}")
     print(f"Features: {X.shape[1]:,}")
 
-    # -----------------------------------------------------
-    # Cross-validation configuration
-    # -----------------------------------------------------
-
     skf = StratifiedKFold(
         n_splits=n_folds,
         shuffle=True,
@@ -598,7 +646,7 @@ def train_baseline_cv(
             eval_metric="auc",
             callbacks=[
                 lgb.early_stopping(
-                    stopping_rounds=50,
+                    stopping_rounds=EARLY_STOPPING_ROUNDS,
                     verbose=False,
                 ),
                 lgb.log_evaluation(period=100),
@@ -608,9 +656,15 @@ def train_baseline_cv(
         probabilities = model.predict_proba(X_val)[:, 1]
 
         if not np.all(np.isfinite(probabilities)):
+
             raise RuntimeError(f"Invalid predictions in fold {fold}.")
 
+        if np.any((probabilities < 0) | (probabilities > 1)):
+
+            raise RuntimeError(f"Invalid probability range in fold {fold}.")
+
         if prediction_assigned[val_idx].any():
+
             raise RuntimeError(f"Duplicate OOF assignment in fold {fold}.")
 
         oof_predictions[val_idx] = probabilities
@@ -623,14 +677,17 @@ def train_baseline_cv(
         )
 
         if metrics["roc_auc"] is None:
+
             raise RuntimeError(f"ROC-AUC unavailable for fold {fold}.")
 
-        fold_metrics.append(metrics)
-
-        # Store fold score explicitly for reliable selection.
+        # Preserve the CV score for model selection.
         model._cv_roc_auc = float(metrics["roc_auc"])
 
+        model._cv_fold = fold
+
         models.append(model)
+
+        fold_metrics.append(metrics)
 
         print(f"ROC-AUC: {metrics['roc_auc']:.6f}")
 
@@ -643,9 +700,11 @@ def train_baseline_cv(
     # -----------------------------------------------------
 
     if not prediction_assigned.all():
+
         raise RuntimeError("Some observations did not receive OOF predictions.")
 
     if not np.all(np.isfinite(oof_predictions)):
+
         raise RuntimeError("OOF predictions contain invalid values.")
 
     elapsed_seconds = time.time() - start_time
@@ -673,6 +732,14 @@ def train_baseline_cv(
     mean_auc = float(np.mean(fold_aucs))
 
     std_auc = float(np.std(fold_aucs))
+
+    oof_metrics["cv_mean_roc_auc"] = mean_auc
+
+    oof_metrics["cv_std_roc_auc"] = std_auc
+
+    oof_metrics["cv_n_folds"] = n_folds
+
+    oof_metrics["cv_seed"] = seed
 
     print("\n" + "=" * 65)
     print("CROSS-VALIDATION SUMMARY")
@@ -704,6 +771,7 @@ def select_best_fold_model(
     """Select the model with the highest recorded CV ROC-AUC."""
 
     if not models:
+
         raise ValueError("No trained models were provided.")
 
     scores = []
@@ -717,13 +785,17 @@ def select_best_fold_model(
         )
 
         if score is None or not np.isfinite(score):
+
             raise ValueError(f"Invalid CV ROC-AUC for model at index {index}.")
 
         scores.append(float(score))
 
     best_index = int(np.argmax(scores))
 
-    return models[best_index], best_index
+    return (
+        models[best_index],
+        best_index,
+    )
 
 
 # =========================================================
@@ -743,7 +815,12 @@ def save_baseline_artifacts(
     ensure_directories()
 
     if not models:
+
         raise ValueError("No trained models were provided.")
+
+    if not isinstance(metrics, dict):
+
+        raise TypeError("metrics must be a dictionary.")
 
     y = np.asarray(y)
 
@@ -753,18 +830,23 @@ def save_baseline_artifacts(
     )
 
     if y.ndim != 1:
+
         raise ValueError("Target must be one-dimensional.")
 
     if len(oof_predictions) != len(y):
+
         raise ValueError("OOF predictions and target lengths do not match.")
 
     if not np.all(np.isfinite(oof_predictions)):
+
         raise ValueError("OOF predictions contain invalid values.")
 
     if not np.isin(y, [0, 1]).all():
+
         raise ValueError("Target must contain only binary labels.")
 
     if np.any((oof_predictions < 0) | (oof_predictions > 1)):
+
         raise ValueError("OOF probabilities must be between 0 and 1.")
 
     # -----------------------------------------------------
@@ -776,15 +858,19 @@ def save_baseline_artifacts(
         applicant_ids = np.asarray(applicant_ids)
 
         if applicant_ids.ndim != 1:
+
             raise ValueError("Applicant IDs must be one-dimensional.")
 
         if len(applicant_ids) != len(y):
+
             raise ValueError("Applicant ID count does not match target length.")
 
         if pd.isna(applicant_ids).any():
+
             raise ValueError("Applicant IDs contain missing values.")
 
         if pd.Series(applicant_ids).duplicated().any():
+
             raise ValueError("Applicant IDs contain duplicates.")
 
     # -----------------------------------------------------
@@ -836,6 +922,13 @@ def save_baseline_artifacts(
             index=False,
         )
 
+        # Verify the saved artifact.
+        verification = pd.read_parquet(temporary_oof_path)
+
+        if len(verification) != len(oof_data):
+
+            raise RuntimeError("OOF artifact verification failed.")
+
         temporary_oof_path.replace(oof_path)
 
     except Exception:
@@ -857,19 +950,36 @@ def save_baseline_artifacts(
     )
 
     # -----------------------------------------------------
-    # Save model selection information
+    # Save training metadata
     # -----------------------------------------------------
 
     model_info = {
         "model_name": "LightGBM_Baseline",
         "model_type": "baseline",
-        "best_model_path": str(model_path),
+        "library": "lightgbm",
+        "library_version": lgb.__version__,
+        "model_path": str(model_path),
         "best_fold": best_model_index + 1,
         "best_fold_roc_auc": best_fold_auc,
         "oof_roc_auc": metrics.get("roc_auc"),
+        "cv_mean_roc_auc": metrics.get("cv_mean_roc_auc"),
+        "cv_std_roc_auc": metrics.get("cv_std_roc_auc"),
+        "n_folds": metrics.get("cv_n_folds"),
+        "random_seed": metrics.get("cv_seed"),
+        "best_iteration": getattr(
+            best_model,
+            "best_iteration_",
+            None,
+        ),
+        "n_features": len(best_model.feature_name_),
+        "feature_names": best_model.feature_name_,
+        "selection_metric": "fold_roc_auc",
         "metrics_path": str(metrics_path),
         "oof_path": str(oof_path),
-        "selection_metric": "fold_roc_auc",
+        "note": (
+            "This is the best-performing CV fold model. "
+            "It is not retrained on the complete training dataset."
+        ),
     }
 
     model_info_path = MODELS_DIR / "baseline_model_info.json"
@@ -892,12 +1002,6 @@ def save_baseline_artifacts(
     logger.info(
         "Saved metrics: %s",
         metrics_path,
-    )
-
-    logger.info(
-        "Selected fold: %d | ROC-AUC: %.6f",
-        best_model_index + 1,
-        best_fold_auc,
     )
 
     return {
@@ -932,6 +1036,7 @@ def main() -> tuple[list, dict]:
     applicant_ids = None
 
     if ID_COLUMN in df.columns:
+
         applicant_ids = df[ID_COLUMN].to_numpy()
 
     # -----------------------------------------------------
@@ -985,4 +1090,5 @@ def main() -> tuple[list, dict]:
 
 
 if __name__ == "__main__":
+
     main()

@@ -15,6 +15,10 @@ Features:
     - Best-fold model persistence
     - Feature metadata persistence
     - Training reports
+
+Note:
+    The saved model is the best-performing CV fold model.
+    It is not a final model retrained on the complete dataset.
 """
 
 from __future__ import annotations
@@ -93,6 +97,8 @@ MLFLOW_EXPERIMENT = "credit-risk-default"
 
 MISSING_CATEGORY = "__MISSING__"
 
+EARLY_STOPPING_ROUNDS = 50
+
 
 # =========================================================
 # DIRECTORY MANAGEMENT
@@ -125,7 +131,7 @@ def ensure_directories() -> None:
 def make_json_serializable(
     value: Any,
 ) -> Any:
-    """Convert NumPy and other values into JSON-compatible objects."""
+    """Convert NumPy and other objects into JSON-compatible values."""
 
     if isinstance(value, dict):
 
@@ -136,11 +142,9 @@ def make_json_serializable(
         return [make_json_serializable(item) for item in value]
 
     if isinstance(value, np.ndarray):
-
         return value.tolist()
 
     if isinstance(value, np.integer):
-
         return int(value)
 
     if isinstance(value, np.floating):
@@ -151,7 +155,6 @@ def make_json_serializable(
         return float(value)
 
     if isinstance(value, np.bool_):
-
         return bool(value)
 
     if isinstance(value, float):
@@ -162,11 +165,12 @@ def make_json_serializable(
         return value
 
     if isinstance(value, Path):
-
         return str(value)
 
-    if value is pd.NA:
+    if isinstance(value, pd.Timestamp):
+        return value.isoformat()
 
+    if value is pd.NA:
         return None
 
     return value
@@ -198,6 +202,7 @@ def save_json(
                 make_json_serializable(data),
                 file,
                 indent=4,
+                ensure_ascii=False,
                 allow_nan=False,
             )
 
@@ -219,7 +224,7 @@ def save_json(
 def setup_mlflow(
     experiment_name: str = MLFLOW_EXPERIMENT,
 ) -> None:
-    """Configure MLflow tracking."""
+    """Configure local MLflow tracking."""
 
     MLFLOW_TRACKING_DIR.mkdir(
         parents=True,
@@ -254,6 +259,25 @@ def log_available_metrics(
                 )
 
 
+def log_parameters(
+    parameters: dict[str, Any],
+) -> None:
+    """Log model parameters to MLflow."""
+
+    for key, value in parameters.items():
+
+        if value is None:
+            continue
+
+        if isinstance(value, (dict, list, tuple)):
+            value = json.dumps(make_json_serializable(value))
+
+        mlflow.log_param(
+            str(key),
+            str(value),
+        )
+
+
 # =========================================================
 # DATA LOADING
 # =========================================================
@@ -267,12 +291,17 @@ def load_features(
     path = Path(path)
 
     if not path.is_absolute():
-
         path = PROJECT_ROOT / path
+
+    path = path.resolve()
 
     if not path.exists():
 
         raise FileNotFoundError(f"Training feature file not found: {path}")
+
+    if not path.is_file():
+
+        raise ValueError(f"Expected a feature file, received: {path}")
 
     logger.info(
         "Loading features from %s",
@@ -335,13 +364,13 @@ def validate_dataset(
 
         raise ValueError("Target column contains non-numeric values.")
 
-    unique_targets = set(target.unique())
+    if not target.isin([0, 1]).all():
 
-    if unique_targets != {0, 1}:
+        raise ValueError("Target must contain only binary labels 0 and 1.")
 
-        raise ValueError(
-            "Target must contain exactly 0 and 1. " f"Found: {unique_targets}"
-        )
+    if target.nunique() != 2:
+
+        raise ValueError("Both target classes must be present.")
 
     if ID_COLUMN in df.columns:
 
@@ -385,10 +414,14 @@ def normalize_categorical_features(
     """
     Convert categorical features into pandas categorical dtype.
 
-    A consistent category vocabulary is maintained.
+    Maintains a consistent category vocabulary.
 
     Missing and unseen values are mapped to MISSING_CATEGORY.
     """
+
+    if not isinstance(X, pd.DataFrame):
+
+        raise TypeError("X must be a pandas DataFrame.")
 
     X = X.copy()
 
@@ -516,6 +549,10 @@ def validate_features(
 
         raise ValueError("Duplicate feature names detected.")
 
+    if not all(isinstance(column, str) for column in X.columns):
+
+        raise ValueError("All feature names must be strings.")
+
     if X.isna().all().any():
 
         empty_columns = X.columns[X.isna().all()].tolist()
@@ -582,7 +619,6 @@ def prepare_data(
     drop_columns = [target_col]
 
     if ID_COLUMN in df.columns:
-
         drop_columns.append(ID_COLUMN)
 
     X = df.drop(columns=drop_columns).copy()
@@ -623,7 +659,9 @@ def prepare_data(
 # =========================================================
 
 
-def get_lgbm_params() -> dict[str, Any]:
+def get_lgbm_params(
+    seed: int = DEFAULT_SEED,
+) -> dict[str, Any]:
     """LightGBM configuration."""
 
     return {
@@ -640,7 +678,7 @@ def get_lgbm_params() -> dict[str, Any]:
         "reg_alpha": 0.1,
         "reg_lambda": 0.1,
         "n_estimators": 1000,
-        "random_state": DEFAULT_SEED,
+        "random_state": seed,
         "n_jobs": -1,
         "verbosity": -1,
         "is_unbalance": True,
@@ -649,12 +687,13 @@ def get_lgbm_params() -> dict[str, Any]:
 
 def get_xgb_params(
     y: np.ndarray | None = None,
+    seed: int = DEFAULT_SEED,
 ) -> dict[str, Any]:
     """
     XGBoost configuration.
 
-    scale_pos_weight is calculated from the training
-    fold's class distribution when y is provided.
+    scale_pos_weight is calculated using the training
+    fold's class distribution.
     """
 
     scale_pos_weight = 3.0
@@ -683,16 +722,18 @@ def get_xgb_params(
         "reg_alpha": 0.1,
         "reg_lambda": 1.0,
         "n_estimators": 1000,
-        "random_state": DEFAULT_SEED,
+        "random_state": seed,
         "n_jobs": -1,
         "scale_pos_weight": scale_pos_weight,
         "tree_method": "hist",
         "enable_categorical": True,
-        "early_stopping_rounds": 50,
+        "early_stopping_rounds": EARLY_STOPPING_ROUNDS,
     }
 
 
-def get_catboost_params() -> dict[str, Any]:
+def get_catboost_params(
+    seed: int = DEFAULT_SEED,
+) -> dict[str, Any]:
     """CatBoost configuration."""
 
     return {
@@ -700,13 +741,13 @@ def get_catboost_params() -> dict[str, Any]:
         "learning_rate": 0.05,
         "depth": 6,
         "l2_leaf_reg": 3.0,
-        "random_seed": DEFAULT_SEED,
+        "random_seed": seed,
         "eval_metric": "AUC",
         "loss_function": "Logloss",
         "verbose": False,
         "auto_class_weights": "Balanced",
         "thread_count": -1,
-        "early_stopping_rounds": 50,
+        "early_stopping_rounds": EARLY_STOPPING_ROUNDS,
     }
 
 
@@ -720,10 +761,11 @@ def train_lgbm(
     y_train: np.ndarray,
     X_val: pd.DataFrame,
     y_val: np.ndarray,
+    seed: int = DEFAULT_SEED,
 ):
     """Train LightGBM with early stopping."""
 
-    model = lgb.LGBMClassifier(**get_lgbm_params())
+    model = lgb.LGBMClassifier(**get_lgbm_params(seed))
 
     model.fit(
         X_train,
@@ -732,7 +774,7 @@ def train_lgbm(
         eval_metric="auc",
         callbacks=[
             lgb.early_stopping(
-                stopping_rounds=50,
+                stopping_rounds=EARLY_STOPPING_ROUNDS,
                 verbose=False,
             ),
             lgb.log_evaluation(period=200),
@@ -747,10 +789,16 @@ def train_xgb(
     y_train: np.ndarray,
     X_val: pd.DataFrame,
     y_val: np.ndarray,
+    seed: int = DEFAULT_SEED,
 ):
     """Train XGBoost with native categorical support."""
 
-    model = xgb.XGBClassifier(**get_xgb_params(y_train))
+    model = xgb.XGBClassifier(
+        **get_xgb_params(
+            y_train,
+            seed,
+        )
+    )
 
     model.fit(
         X_train,
@@ -783,7 +831,10 @@ def prepare_catboost_data(
             .astype(str)
         )
 
-    return X_cb, categorical_columns
+    return (
+        X_cb,
+        categorical_columns,
+    )
 
 
 def train_catboost(
@@ -791,6 +842,7 @@ def train_catboost(
     y_train: np.ndarray,
     X_val: pd.DataFrame,
     y_val: np.ndarray,
+    seed: int = DEFAULT_SEED,
 ):
     """Train CatBoost with categorical feature support."""
 
@@ -798,7 +850,7 @@ def train_catboost(
 
     X_val_cb, _ = prepare_catboost_data(X_val)
 
-    model = CatBoostClassifier(**get_catboost_params())
+    model = CatBoostClassifier(**get_catboost_params(seed))
 
     model.fit(
         X_train_cb,
@@ -841,6 +893,10 @@ def get_positive_class_probabilities(
     if len(positive_indices) != 1:
 
         raise ValueError("Model does not contain exactly one positive class.")
+
+    if probabilities.ndim != 2:
+
+        raise ValueError("Model predict_proba must return a two-dimensional array.")
 
     predictions = probabilities[
         :,
@@ -913,7 +969,7 @@ def build_feature_metadata(
     )
 
     return {
-        "metadata_version": "2.0",
+        "metadata_version": "2.1",
         "model_name": model_name,
         "feature_columns": X.columns.tolist(),
         "categorical_columns": categorical_columns,
@@ -948,6 +1004,18 @@ def validate_training_inputs(
 
         raise TypeError("X must be a pandas DataFrame.")
 
+    if not isinstance(n_folds, (int, np.integer)):
+
+        raise TypeError("n_folds must be an integer.")
+
+    if n_folds < 2:
+
+        raise ValueError("n_folds must be at least 2.")
+
+    if X.empty:
+
+        raise ValueError("Feature matrix cannot be empty.")
+
     y = np.asarray(y)
 
     if y.ndim != 1:
@@ -958,6 +1026,10 @@ def validate_training_inputs(
 
         raise ValueError("Feature and target length mismatch.")
 
+    if pd.isna(y).any():
+
+        raise ValueError("Target contains missing values.")
+
     if not np.isin(
         y,
         [0, 1],
@@ -966,10 +1038,6 @@ def validate_training_inputs(
         raise ValueError("Target must contain only binary values 0 and 1.")
 
     y = y.astype(np.int32)
-
-    if n_folds < 2:
-
-        raise ValueError("n_folds must be at least 2.")
 
     class_counts = np.bincount(
         y,
@@ -980,12 +1048,17 @@ def validate_training_inputs(
 
         raise ValueError(
             "Each target class must contain at least "
-            f"{n_folds} samples. Found: {class_counts.tolist()}"
+            f"{n_folds} samples. "
+            f"Found: {class_counts.tolist()}"
         )
 
     if applicant_ids is not None:
 
         applicant_ids = np.asarray(applicant_ids)
+
+        if applicant_ids.ndim != 1:
+
+            raise ValueError("Applicant IDs must be one-dimensional.")
 
         if len(applicant_ids) != len(y):
 
@@ -1081,6 +1154,13 @@ def save_oof_predictions(
             index=False,
         )
 
+        # Verify the saved file.
+        verification = pd.read_parquet(temporary_path)
+
+        if len(verification) != len(oof_data):
+
+            raise RuntimeError("OOF artifact verification failed.")
+
         temporary_path.replace(path)
 
     except Exception:
@@ -1124,7 +1204,10 @@ def train_model_cv(
         n_folds=n_folds,
     )
 
-    # Normalize categorical features consistently.
+    # -----------------------------------------------------
+    # Consistent categorical vocabulary
+    # -----------------------------------------------------
+
     X, categories = normalize_categorical_features(X)
 
     validate_features(X)
@@ -1162,25 +1245,42 @@ def train_model_cv(
 
     training_start = time.time()
 
+    # -----------------------------------------------------
+    # MLflow experiment
+    # -----------------------------------------------------
+
     with mlflow.start_run(run_name=model_name) as run:
 
         # -------------------------------------------------
-        # LOG PARAMETERS
+        # Log parameters
         # -------------------------------------------------
 
-        mlflow.log_params(
-            {
-                "model_type": model_name,
-                "n_folds": n_folds,
-                "n_features": X.shape[1],
-                "n_samples": X.shape[0],
-                "random_seed": seed,
-                "categorical_features": len(get_categorical_columns(X)),
-            }
-        )
+        parameters = {
+            "model_type": model_name,
+            "n_folds": n_folds,
+            "n_features": X.shape[1],
+            "n_samples": X.shape[0],
+            "random_seed": seed,
+            "categorical_features": len(get_categorical_columns(X)),
+            "early_stopping_rounds": EARLY_STOPPING_ROUNDS,
+        }
+
+        if model_name == "LightGBM":
+
+            parameters.update(get_lgbm_params(seed))
+
+        elif model_name == "XGBoost":
+
+            parameters.update(get_xgb_params(y, seed))
+
+        elif model_name == "CatBoost":
+
+            parameters.update(get_catboost_params(seed))
+
+        log_parameters(parameters)
 
         # -------------------------------------------------
-        # CROSS-VALIDATION
+        # Cross-validation
         # -------------------------------------------------
 
         for fold, (train_idx, val_idx) in enumerate(
@@ -1203,13 +1303,16 @@ def train_model_cv(
 
             y_val = y[val_idx]
 
+            # Train model.
             model = MODEL_TRAINERS[model_name](
                 X_train,
                 y_train,
                 X_val,
                 y_val,
+                seed,
             )
 
+            # Predict validation probabilities.
             val_predictions = predict_model(
                 model,
                 X_val,
@@ -1220,6 +1323,10 @@ def train_model_cv(
 
                 raise RuntimeError(f"Fold {fold} prediction length mismatch.")
 
+            if not np.all(np.isfinite(val_predictions)):
+
+                raise RuntimeError(f"Invalid predictions in fold {fold}.")
+
             if prediction_assigned[val_idx].any():
 
                 raise RuntimeError(f"Duplicate OOF assignment in fold {fold}.")
@@ -1228,14 +1335,24 @@ def train_model_cv(
 
             prediction_assigned[val_idx] = True
 
+            # Evaluate fold.
             metrics = evaluate_model(
                 y_val,
                 val_predictions,
             )
 
+            if metrics["roc_auc"] is None:
+
+                raise RuntimeError(f"ROC-AUC unavailable in fold {fold}.")
+
             fold_metrics.append(metrics)
 
             fold_models.append(model)
+
+            # Store fold information.
+            model._cv_fold = fold
+
+            model._cv_roc_auc = float(metrics["roc_auc"])
 
             print_metrics(
                 metrics,
@@ -1248,15 +1365,15 @@ def train_model_cv(
             )
 
             logger.info(
-                "%s Fold %d | ROC-AUC: %s | KS: %s",
+                "%s Fold %d | ROC-AUC: %.6f | KS: %s",
                 model_name,
                 fold,
-                metrics.get("roc_auc"),
-                metrics.get("ks"),
+                metrics["roc_auc"],
+                metrics["ks"],
             )
 
         # -------------------------------------------------
-        # VALIDATE OOF PREDICTIONS
+        # Validate OOF predictions
         # -------------------------------------------------
 
         if not prediction_assigned.all():
@@ -1272,7 +1389,7 @@ def train_model_cv(
             raise RuntimeError("OOF predictions contain probabilities outside [0, 1].")
 
         # -------------------------------------------------
-        # OVERALL OOF EVALUATION
+        # Overall OOF evaluation
         # -------------------------------------------------
 
         oof_metrics = evaluate_model(
@@ -1290,6 +1407,38 @@ def train_model_cv(
             prefix="oof_",
         )
 
+        # -------------------------------------------------
+        # CV summary
+        # -------------------------------------------------
+
+        fold_auc_scores = [metrics["roc_auc"] for metrics in fold_metrics]
+
+        cv_mean_auc = float(np.mean(fold_auc_scores))
+
+        cv_std_auc = float(np.std(fold_auc_scores))
+
+        oof_metrics["cv_mean_roc_auc"] = cv_mean_auc
+
+        oof_metrics["cv_std_roc_auc"] = cv_std_auc
+
+        oof_metrics["cv_n_folds"] = n_folds
+
+        oof_metrics["cv_seed"] = seed
+
+        mlflow.log_metric(
+            "cv_mean_roc_auc",
+            cv_mean_auc,
+        )
+
+        mlflow.log_metric(
+            "cv_std_roc_auc",
+            cv_std_auc,
+        )
+
+        # -------------------------------------------------
+        # Training time
+        # -------------------------------------------------
+
         training_time_seconds = time.time() - training_start
 
         training_time_minutes = training_time_seconds / 60
@@ -1300,7 +1449,7 @@ def train_model_cv(
         )
 
         # -------------------------------------------------
-        # SAVE OOF PREDICTIONS
+        # Save OOF predictions
         # -------------------------------------------------
 
         oof_path = OOF_DIR / f"{model_name.lower()}_oof.parquet"
@@ -1318,14 +1467,8 @@ def train_model_cv(
         )
 
         # -------------------------------------------------
-        # SELECT BEST FOLD MODEL
+        # Select best fold model
         # -------------------------------------------------
-
-        fold_auc_scores = [metrics.get("roc_auc") for metrics in fold_metrics]
-
-        if any(score is None or not np.isfinite(score) for score in fold_auc_scores):
-
-            raise RuntimeError("Cannot select best fold: ROC-AUC unavailable.")
 
         best_fold_idx = int(np.argmax(fold_auc_scores))
 
@@ -1333,8 +1476,14 @@ def train_model_cv(
 
         best_fold_auc = float(fold_auc_scores[best_fold_idx])
 
+        best_iteration = getattr(
+            best_model,
+            "best_iteration_",
+            None,
+        )
+
         # -------------------------------------------------
-        # SAVE MODEL
+        # Save best model
         # -------------------------------------------------
 
         model_path = MODELS_DIR / f"{model_name.lower()}_model.pkl"
@@ -1344,13 +1493,8 @@ def train_model_cv(
             model_path,
         )
 
-        logger.info(
-            "Saved model: %s",
-            model_path,
-        )
-
         # -------------------------------------------------
-        # SAVE FEATURE METADATA
+        # Save feature metadata
         # -------------------------------------------------
 
         feature_metadata = build_feature_metadata(
@@ -1366,6 +1510,9 @@ def train_model_cv(
                 "best_fold_roc_auc": best_fold_auc,
                 "oof_roc_auc": oof_metrics.get("roc_auc"),
                 "oof_ks": oof_metrics.get("ks"),
+                "best_iteration": best_iteration,
+                "cv_mean_roc_auc": cv_mean_auc,
+                "cv_std_roc_auc": cv_std_auc,
             }
         )
 
@@ -1377,7 +1524,26 @@ def train_model_cv(
         )
 
         # -------------------------------------------------
-        # MLFLOW MODEL LOGGING
+        # Save fold metrics
+        # -------------------------------------------------
+
+        fold_report = {
+            "model_name": model_name,
+            "fold_metrics": fold_metrics,
+            "cv_mean_roc_auc": cv_mean_auc,
+            "cv_std_roc_auc": cv_std_auc,
+            "oof_metrics": oof_metrics,
+        }
+
+        fold_report_path = REPORTS_DIR / f"{model_name.lower()}_fold_metrics.json"
+
+        save_json(
+            fold_report,
+            fold_report_path,
+        )
+
+        # -------------------------------------------------
+        # MLflow model logging
         # -------------------------------------------------
 
         try:
@@ -1402,6 +1568,20 @@ def train_model_cv(
                 "MLflow model logging failed. " "The local model has still been saved."
             )
 
+        # -------------------------------------------------
+        # Log local artifacts
+        # -------------------------------------------------
+
+        mlflow.log_artifact(
+            str(metadata_path),
+            artifact_path="metadata",
+        )
+
+        mlflow.log_artifact(
+            str(fold_report_path),
+            artifact_path="reports",
+        )
+
         run_id = run.info.run_id
 
     logger.info(
@@ -1420,6 +1600,7 @@ def train_model_cv(
         "best_model_path": str(model_path),
         "metadata_path": str(metadata_path),
         "oof_path": str(oof_path),
+        "fold_report_path": str(fold_report_path),
         "training_time_minutes": training_time_minutes,
     }
 
@@ -1510,6 +1691,8 @@ def save_model_comparison(
         "recall": metrics.get("recall"),
         "lift_at_10": metrics.get("lift_at_10"),
         "lift_at_20": metrics.get("lift_at_20"),
+        "cv_mean_roc_auc": metrics.get("cv_mean_roc_auc"),
+        "cv_std_roc_auc": metrics.get("cv_std_roc_auc"),
     }
 
     best_model_path = MODELS_DIR / "best_model_info.json"
@@ -1547,7 +1730,7 @@ def main() -> None:
     ensure_directories()
 
     # -----------------------------------------------------
-    # LOAD DATA
+    # Load data
     # -----------------------------------------------------
 
     df = load_features()
@@ -1559,7 +1742,7 @@ def main() -> None:
         applicant_ids = df[ID_COLUMN].to_numpy()
 
     # -----------------------------------------------------
-    # PREPARE DATA
+    # Prepare data
     # -----------------------------------------------------
 
     X, y = prepare_data(df)
@@ -1573,7 +1756,7 @@ def main() -> None:
     results = []
 
     # -----------------------------------------------------
-    # TRAIN MODELS
+    # Train models
     # -----------------------------------------------------
 
     for model_name in models_to_train:
@@ -1595,7 +1778,7 @@ def main() -> None:
         results.append(result)
 
     # -----------------------------------------------------
-    # COMPARE MODELS
+    # Compare models
     # -----------------------------------------------------
 
     print("\n" + "=" * 75)
@@ -1618,7 +1801,7 @@ def main() -> None:
     print("OOF KS: " f"{best_model['oof_metrics']['ks']:.6f}")
 
     # -----------------------------------------------------
-    # SAVE REPORTS
+    # Save reports
     # -----------------------------------------------------
 
     save_model_comparison(
@@ -1640,4 +1823,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+
     main()

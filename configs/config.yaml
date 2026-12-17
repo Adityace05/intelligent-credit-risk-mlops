@@ -1,16 +1,32 @@
 # ============================================================
-# PROJECT CONFIGURATION
+# CREDIT RISK MLOPS - CENTRAL PROJECT CONFIGURATION
+# ============================================================
+#
+# IMPORTANT:
+# Data loading and feature pipeline currently consume selected
+# values from this file.
+#
+# Some model-training, tuning and serving settings are still
+# defined directly inside their respective Python modules.
+# Those settings must be migrated before this file becomes
+# the single source of truth.
+#
+# ============================================================
+
+# ============================================================
+# 1. PROJECT INFORMATION
 # ============================================================
 
 project:
   name: "Credit Risk MLOps"
-  version: "2.0.0"
+  version: "2.1.0"
   description: "End-to-end credit risk prediction and MLOps pipeline"
+
   seed: 42
   environment: "development"
 
 # ============================================================
-# DIRECTORY CONFIGURATION
+# 2. DIRECTORY CONFIGURATION
 # ============================================================
 
 paths:
@@ -21,8 +37,11 @@ paths:
     features: "data/features"
 
   models: "models"
+
   reports: "reports"
+
   mlruns: "mlruns"
+
   logs: "logs"
 
   artifacts:
@@ -31,20 +50,23 @@ paths:
     metrics: "reports/metrics"
 
 # ============================================================
-# DATA CONFIGURATION
+# 3. DATA CONFIGURATION
 # ============================================================
 
 data:
   train_file: "application_train.csv"
+
   test_file: "application_test.csv"
 
   target_column: "TARGET"
+
   id_column: "SK_ID_CURR"
 
   file_format: "csv"
 
   supplementary:
     bureau: "bureau.csv"
+
     bureau_balance: "bureau_balance.csv"
 
     previous_application: "previous_application.csv"
@@ -56,12 +78,14 @@ data:
     credit_card_balance: "credit_card_balance.csv"
 
 # ============================================================
-# DATA VALIDATION
+# 4. DATA VALIDATION
 # ============================================================
 
 data_validation:
   check_missing_values: true
+
   check_duplicates: true
+
   check_target_distribution: true
 
   check_infinite_values: true
@@ -75,7 +99,7 @@ data_validation:
     - 1
 
 # ============================================================
-# EXPLORATORY DATA ANALYSIS
+# 5. EXPLORATORY DATA ANALYSIS
 # ============================================================
 
 eda:
@@ -92,7 +116,7 @@ eda:
   save_reports: true
 
 # ============================================================
-# FEATURE ENGINEERING
+# 6. FEATURE ENGINEERING
 # ============================================================
 
 feature_engineering:
@@ -123,7 +147,7 @@ feature_engineering:
   preserve_id_column: true
 
 # ============================================================
-# DATA SPLITTING
+# 7. TRAINING CONFIGURATION
 # ============================================================
 
 training:
@@ -142,7 +166,7 @@ training:
   cv_strategy: "StratifiedKFold"
 
 # ============================================================
-# MODEL CONFIGURATION
+# 8. MODEL SELECTION
 # ============================================================
 
 models:
@@ -162,7 +186,7 @@ models:
   model_format: "joblib"
 
 # ============================================================
-# LIGHTGBM
+# 9. LIGHTGBM CONFIGURATION
 # ============================================================
 
 lightgbm:
@@ -187,7 +211,7 @@ lightgbm:
   early_stopping_rounds: 50
 
 # ============================================================
-# XGBOOST
+# 10. XGBOOST CONFIGURATION
 # ============================================================
 
 xgboost:
@@ -214,7 +238,7 @@ xgboost:
   early_stopping_rounds: 50
 
 # ============================================================
-# CATBOOST
+# 11. CATBOOST CONFIGURATION
 # ============================================================
 
 catboost:
@@ -237,7 +261,7 @@ catboost:
   early_stopping_rounds: 50
 
 # ============================================================
-# HYPERPARAMETER OPTIMIZATION
+# 12. HYPERPARAMETER OPTIMIZATION
 # ============================================================
 
 optuna:
@@ -254,18 +278,18 @@ optuna:
   pruner: "MedianPruner"
 
 # ============================================================
-# CLASS IMBALANCE
+# 13. CLASS IMBALANCE
 # ============================================================
 
 imbalance:
-  enabled: false
+  enabled: true
 
-  method: "class_weight"
+  method: "model_specific"
 
   sampling_strategy: "auto"
 
 # ============================================================
-# EXPERIMENT TRACKING
+# 14. EXPERIMENT TRACKING
 # ============================================================
 
 mlflow:
@@ -273,7 +297,7 @@ mlflow:
 
   tracking_uri: "mlruns"
 
-  experiment_name: "Credit Risk Prediction"
+  experiment_name: "credit-risk-default"
 
   log_parameters: true
 
@@ -284,10 +308,12 @@ mlflow:
   log_artifacts: true
 
 # ============================================================
-# MODEL EVALUATION
+# 15. MODEL EVALUATION
 # ============================================================
 
 evaluation:
+  primary_metric: "roc_auc"
+
   metrics:
     - "roc_auc"
     - "average_precision"
@@ -296,6 +322,8 @@ evaluation:
     - "f1"
     - "ks"
     - "log_loss"
+    - "lift_at_10"
+    - "lift_at_20"
 
   generate_confusion_matrix: true
 
@@ -308,7 +336,7 @@ evaluation:
   generate_shap_analysis: true
 
 # ============================================================
-# MODEL EXPLAINABILITY
+# 16. MODEL EXPLAINABILITY
 # ============================================================
 
 explainability:
@@ -321,7 +349,7 @@ explainability:
   sample_size: 1000
 
 # ============================================================
-# MODEL SERVING
+# 17. MODEL SERVING
 # ============================================================
 
 serving:
@@ -342,7 +370,7 @@ serving:
   enable_readiness_check: true
 
 # ============================================================
-# LOGGING
+# 18. LOGGING
 # ============================================================
 
 logging:
@@ -355,7 +383,7 @@ logging:
   filename: "logs/pipeline.log"
 
 # ============================================================
-# REPRODUCIBILITY
+# 19. REPRODUCIBILITY
 # ============================================================
 
 reproducibility:

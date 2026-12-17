@@ -8,7 +8,7 @@ Feature groups:
     4. Document and contact features
     5. Social circle features
     6. Regional features
-    7. Ordinal categorical encoding
+    7. Education ordinal encoding
 
 All functions return a new DataFrame and preserve the
 original input DataFrame.
@@ -17,7 +17,6 @@ original input DataFrame.
 from __future__ import annotations
 
 import logging
-from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -63,6 +62,18 @@ DOCUMENT_PREFIX = "FLAG_DOCUMENT_"
 # =========================================================
 
 
+def _numeric_column(
+    df: pd.DataFrame,
+    column: str,
+) -> pd.Series:
+    """Convert a column to numeric, coercing invalid values to NaN."""
+
+    return pd.to_numeric(
+        df[column],
+        errors="coerce",
+    )
+
+
 def _safe_divide(
     numerator: pd.Series,
     denominator: pd.Series,
@@ -70,8 +81,7 @@ def _safe_divide(
     """
     Perform safe element-wise division.
 
-    Zero denominators and infinite results are converted
-    to NaN rather than infinity.
+    Zero denominators and infinite results become NaN.
     """
 
     numerator = pd.to_numeric(
@@ -84,10 +94,7 @@ def _safe_divide(
         errors="coerce",
     )
 
-    denominator = denominator.replace(
-        0,
-        np.nan,
-    )
+    denominator = denominator.replace(0, np.nan)
 
     result = numerator / denominator
 
@@ -97,29 +104,13 @@ def _safe_divide(
     )
 
 
-def _numeric_column(
-    df: pd.DataFrame,
-    column: str,
-) -> pd.Series:
-    """
-    Return a numeric version of a column.
-
-    Missing or non-numeric values become NaN.
-    """
-
-    return pd.to_numeric(
-        df[column],
-        errors="coerce",
-    )
-
-
 def _add_feature_if_available(
     df: pd.DataFrame,
     feature_name: str,
     numerator: str,
     denominator: str,
 ) -> None:
-    """Create a ratio feature when both source columns exist."""
+    """Create a ratio only when both input columns are available."""
 
     if numerator not in df.columns:
         return
@@ -140,14 +131,30 @@ def _clean_infinite_values(
 
     numeric_columns = df.select_dtypes(include=[np.number]).columns
 
-    if len(numeric_columns) > 0:
-
+    if len(numeric_columns):
         df[numeric_columns] = df[numeric_columns].replace(
             [np.inf, -np.inf],
             np.nan,
         )
 
     return df
+
+
+def _validate_input(
+    df: pd.DataFrame,
+) -> None:
+    """Validate the input DataFrame."""
+
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("Input must be a pandas DataFrame.")
+
+    if df.empty:
+        raise ValueError("Cannot generate features from an empty DataFrame.")
+
+    if df.columns.duplicated().any():
+        duplicates = df.columns[df.columns.duplicated()].tolist()
+
+        raise ValueError(f"Duplicate column names detected: {duplicates}")
 
 
 # =========================================================
@@ -167,18 +174,15 @@ def create_ratios(
         CREDIT_TERM
         CREDIT_GOODS_RATIO
         INCOME_PER_PERSON
+        INCOME_PER_FAMILY_MEMBER
         INCOME_PER_CHILD
         ANNUITY_CREDIT_RATIO
         DOWN_PAYMENT_RATIO
-        INCOME_PER_FAMILY_MEMBER
     """
 
     df = df.copy()
 
-    # -----------------------------------------------------
-    # Credit ratios
-    # -----------------------------------------------------
-
+    # Credit-related ratios
     _add_feature_if_available(
         df,
         "CREDIT_INCOME_RATIO",
@@ -207,32 +211,6 @@ def create_ratios(
         "AMT_GOODS_PRICE",
     )
 
-    # -----------------------------------------------------
-    # Income ratios
-    # -----------------------------------------------------
-
-    if "AMT_INCOME_TOTAL" in df.columns and "CNT_FAM_MEMBERS" in df.columns:
-
-        df["INCOME_PER_PERSON"] = _safe_divide(
-            _numeric_column(df, "AMT_INCOME_TOTAL"),
-            _numeric_column(df, "CNT_FAM_MEMBERS"),
-        )
-
-        # Retained for backward compatibility with the
-        # existing feature definitions.
-        df["INCOME_PER_FAMILY_MEMBER"] = df["INCOME_PER_PERSON"]
-
-    if "AMT_INCOME_TOTAL" in df.columns and "CNT_CHILDREN" in df.columns:
-
-        df["INCOME_PER_CHILD"] = _safe_divide(
-            _numeric_column(df, "AMT_INCOME_TOTAL"),
-            _numeric_column(df, "CNT_CHILDREN"),
-        )
-
-    # -----------------------------------------------------
-    # Payment ratios
-    # -----------------------------------------------------
-
     _add_feature_if_available(
         df,
         "ANNUITY_CREDIT_RATIO",
@@ -240,7 +218,45 @@ def create_ratios(
         "AMT_CREDIT",
     )
 
-    if "AMT_GOODS_PRICE" in df.columns and "AMT_CREDIT" in df.columns:
+    # Income per family member
+    if {
+        "AMT_INCOME_TOTAL",
+        "CNT_FAM_MEMBERS",
+    }.issubset(df.columns):
+
+        income = _numeric_column(
+            df,
+            "AMT_INCOME_TOTAL",
+        )
+
+        family_members = _numeric_column(
+            df,
+            "CNT_FAM_MEMBERS",
+        )
+
+        df["INCOME_PER_PERSON"] = _safe_divide(
+            income,
+            family_members,
+        )
+
+        df["INCOME_PER_FAMILY_MEMBER"] = df["INCOME_PER_PERSON"]
+
+    # Income per child
+    if {
+        "AMT_INCOME_TOTAL",
+        "CNT_CHILDREN",
+    }.issubset(df.columns):
+
+        df["INCOME_PER_CHILD"] = _safe_divide(
+            _numeric_column(df, "AMT_INCOME_TOTAL"),
+            _numeric_column(df, "CNT_CHILDREN"),
+        )
+
+    # Down payment ratio
+    if {
+        "AMT_GOODS_PRICE",
+        "AMT_CREDIT",
+    }.issubset(df.columns):
 
         goods_price = _numeric_column(
             df,
@@ -271,30 +287,28 @@ def create_age_features(
     """
     Generate age and employment-related features.
 
-    Important:
-        DAYS_EMPLOYED = 365243 is a special placeholder
-        indicating that employment duration is unavailable.
-
-        It is converted to NaN before calculating
-        employment-related features.
+    Home Credit uses 365243 as a special DAYS_EMPLOYED
+    placeholder. It is treated as missing.
     """
 
     df = df.copy()
 
-    # -----------------------------------------------------
-    # Convert days into years
-    # -----------------------------------------------------
-
+    # Age in years
     if "DAYS_BIRTH" in df.columns:
 
-        df["AGE_YEARS"] = -_numeric_column(df, "DAYS_BIRTH") / 365.25
+        days_birth = _numeric_column(
+            df,
+            "DAYS_BIRTH",
+        )
 
-        # Age should be positive and realistic.
+        df["AGE_YEARS"] = -days_birth / 365.25
+
         df.loc[
             (df["AGE_YEARS"] <= 0) | (df["AGE_YEARS"] > 120),
             "AGE_YEARS",
         ] = np.nan
 
+    # Employment duration
     if "DAYS_EMPLOYED" in df.columns:
 
         employed_days = _numeric_column(
@@ -302,7 +316,6 @@ def create_age_features(
             "DAYS_EMPLOYED",
         )
 
-        # Handle Home Credit employment anomaly.
         employed_days = employed_days.replace(
             DAYS_EMPLOYED_ANOMALY,
             np.nan,
@@ -315,6 +328,7 @@ def create_age_features(
             "EMPLOYED_YEARS",
         ] = np.nan
 
+    # Registration duration
     if "DAYS_REGISTRATION" in df.columns:
 
         registration_days = _numeric_column(
@@ -329,6 +343,7 @@ def create_age_features(
             "REGISTRATION_YEARS",
         ] = np.nan
 
+    # ID publication duration
     if "DAYS_ID_PUBLISH" in df.columns:
 
         id_days = _numeric_column(
@@ -343,6 +358,7 @@ def create_age_features(
             "ID_PUBLISH_YEARS",
         ] = np.nan
 
+    # Phone change duration
     if "DAYS_LAST_PHONE_CHANGE" in df.columns:
 
         phone_days = _numeric_column(
@@ -357,11 +373,11 @@ def create_age_features(
             "PHONE_CHANGE_YEARS",
         ] = np.nan
 
-    # -----------------------------------------------------
-    # Employment-related features
-    # -----------------------------------------------------
-
-    if "EMPLOYED_YEARS" in df.columns and "AGE_YEARS" in df.columns:
+    # Employment-related ratios
+    if {
+        "EMPLOYED_YEARS",
+        "AGE_YEARS",
+    }.issubset(df.columns):
 
         df["EMPLOYMENT_RATIO"] = _safe_divide(
             df["EMPLOYED_YEARS"],
@@ -375,7 +391,6 @@ def create_age_features(
             df["AGE_YEARS"] - 18,
         )
 
-        # Remove impossible values.
         df.loc[
             df["START_WORK_AGE"] < 0,
             "START_WORK_AGE",
@@ -391,11 +406,11 @@ def create_age_features(
             "EMPLOYMENT_STABILITY",
         ] = np.nan
 
-    # -----------------------------------------------------
     # Age at ID publication
-    # -----------------------------------------------------
-
-    if "AGE_YEARS" in df.columns and "ID_PUBLISH_YEARS" in df.columns:
+    if {
+        "AGE_YEARS",
+        "ID_PUBLISH_YEARS",
+    }.issubset(df.columns):
 
         df["AGE_AT_ID_PUBLISH"] = df["AGE_YEARS"] - df["ID_PUBLISH_YEARS"]
 
@@ -404,15 +419,10 @@ def create_age_features(
             "AGE_AT_ID_PUBLISH",
         ] = np.nan
 
-    # -----------------------------------------------------
-    # Retirement feature
-    # -----------------------------------------------------
-
+    # Approximate years until retirement
     if "AGE_YEARS" in df.columns:
 
-        df["RETIREMENT_AGE_REMAINING"] = 65 - df["AGE_YEARS"]
-
-        df["RETIREMENT_AGE_REMAINING"] = df["RETIREMENT_AGE_REMAINING"].clip(lower=0)
+        df["RETIREMENT_AGE_REMAINING"] = (65 - df["AGE_YEARS"]).clip(lower=0)
 
     return _clean_infinite_values(df)
 
@@ -428,7 +438,12 @@ def create_ext_source_features(
     """
     Generate features from external credit scoring sources.
 
-    Uses whichever EXT_SOURCE columns are available.
+    Includes:
+        Statistical aggregations
+        Weighted score
+        Missing source count
+        Non-linear transformations
+        Pairwise interactions
     """
 
     df = df.copy()
@@ -445,10 +460,7 @@ def create_ext_source_features(
         errors="coerce",
     )
 
-    # -----------------------------------------------------
-    # Statistical features
-    # -----------------------------------------------------
-
+    # Statistical aggregations
     df["EXT_SOURCE_MEAN"] = ext_data.mean(axis=1)
 
     df["EXT_SOURCE_STD"] = ext_data.std(axis=1)
@@ -469,10 +481,14 @@ def create_ext_source_features(
         min_count=1,
     )
 
-    # -----------------------------------------------------
-    # Weighted combination
-    # -----------------------------------------------------
+    # Number of available external scores
+    df["EXT_SOURCE_COUNT"] = ext_data.notna().sum(axis=1)
 
+    df["EXT_SOURCE_MISSING_COUNT"] = (
+        len(EXTERNAL_SOURCE_COLUMNS) - df["EXT_SOURCE_COUNT"]
+    )
+
+    # Weighted average
     weights = {
         "EXT_SOURCE_1": 0.2,
         "EXT_SOURCE_2": 0.4,
@@ -499,24 +515,17 @@ def create_ext_source_features(
 
         available_weight += values.notna().astype(float) * weight
 
-    # Normalize using the weights available for each row.
     df["EXT_SOURCE_WEIGHTED"] = _safe_divide(
         weighted_sum,
         available_weight,
     )
 
-    # -----------------------------------------------------
-    # Non-linear features
-    # -----------------------------------------------------
-
+    # Squared features
     for column in available_columns:
 
         df[f"{column}_SQUARED"] = ext_data[column] ** 2
 
-    # -----------------------------------------------------
-    # Interaction features
-    # -----------------------------------------------------
-
+    # Pairwise interactions
     interaction_pairs = [
         ("EXT_SOURCE_1", "EXT_SOURCE_2", "EXT_1_2"),
         ("EXT_SOURCE_1", "EXT_SOURCE_3", "EXT_1_3"),
@@ -540,16 +549,11 @@ def create_ext_source_features(
 def create_document_features(
     df: pd.DataFrame,
 ) -> pd.DataFrame:
-    """
-    Generate document, contact and address flag features.
-    """
+    """Generate document, contact and address flag features."""
 
     df = df.copy()
 
-    # -----------------------------------------------------
-    # Document flags
-    # -----------------------------------------------------
-
+    # Document features
     document_columns = [
         column for column in df.columns if column.startswith(DOCUMENT_PREFIX)
     ]
@@ -570,13 +574,10 @@ def create_document_features(
             axis=1,
         )
 
-        # Retained for compatibility with the old pipeline.
+        # Backward compatibility
         df["TOTAL_FLAGS"] = df["DOCUMENT_COUNT"]
 
-    # -----------------------------------------------------
-    # Contact flags
-    # -----------------------------------------------------
-
+    # Contact features
     available_contact_columns = [
         column for column in CONTACT_COLUMNS if column in df.columns
     ]
@@ -597,10 +598,7 @@ def create_document_features(
             axis=1,
         )
 
-    # -----------------------------------------------------
-    # Address flags
-    # -----------------------------------------------------
-
+    # Address features
     available_address_columns = [
         column for column in ADDRESS_FLAG_COLUMNS if column in df.columns
     ]
@@ -617,7 +615,7 @@ def create_document_features(
             min_count=1,
         )
 
-    return df
+    return _clean_infinite_values(df)
 
 
 # =========================================================
@@ -646,7 +644,7 @@ def create_social_features(
         "OBS_60_CNT_SOCIAL_CIRCLE",
     )
 
-    return df
+    return _clean_infinite_values(df)
 
 
 # =========================================================
@@ -660,10 +658,6 @@ def create_region_features(
     """Generate regional and population-related features."""
 
     df = df.copy()
-
-    # -----------------------------------------------------
-    # Regional rating features
-    # -----------------------------------------------------
 
     rating_columns = [
         "REGION_RATING_CLIENT",
@@ -688,14 +682,11 @@ def create_region_features(
             min_count=1,
         )
 
-    # -----------------------------------------------------
-    # Population and region interaction
-    # -----------------------------------------------------
-
-    if (
-        "REGION_POPULATION_RELATIVE" in df.columns
-        and "LIVE_REGION_NOT_WORK_REGION" in df.columns
-    ):
+    # Population and regional interaction
+    if {
+        "REGION_POPULATION_RELATIVE",
+        "LIVE_REGION_NOT_WORK_REGION",
+    }.issubset(df.columns):
 
         df["POPULATION_x_LIVE_REGION"] = _numeric_column(
             df,
@@ -717,21 +708,18 @@ def encode_categorical_ordinal(
     df: pd.DataFrame,
 ) -> pd.DataFrame:
     """
-    Encode selected categorical columns using domain-based
-    ordinal mappings.
+    Encode genuinely ordered categorical features.
 
-    Unknown and missing categories receive -1.
+    Only education is encoded because its categories have
+    a meaningful educational progression.
 
-    Original categorical columns are preserved.
+    Nominal categories such as income type, family status
+    and housing type remain categorical.
     """
 
     df = df.copy()
 
-    # -----------------------------------------------------
-    # Education
-    # -----------------------------------------------------
-
-    edu_map = {
+    education_map = {
         "Lower secondary": 0,
         "Secondary / secondary special": 1,
         "Incomplete higher": 2,
@@ -744,78 +732,7 @@ def encode_categorical_ordinal(
         df["EDUCATION_LEVEL"] = (
             df["NAME_EDUCATION_TYPE"]
             .astype("string")
-            .map(edu_map)
-            .fillna(-1)
-            .astype("int8")
-        )
-
-    # -----------------------------------------------------
-    # Income type
-    # -----------------------------------------------------
-
-    income_map = {
-        "Working": 3,
-        "Commercial associate": 2,
-        "State servant": 4,
-        "Pensioner": 1,
-        "Unemployed": 0,
-        "Student": 0,
-        "Businessman": 2,
-        "Maternity leave": 0,
-    }
-
-    if "NAME_INCOME_TYPE" in df.columns:
-
-        df["INCOME_TYPE_LEVEL"] = (
-            df["NAME_INCOME_TYPE"]
-            .astype("string")
-            .map(income_map)
-            .fillna(-1)
-            .astype("int8")
-        )
-
-    # -----------------------------------------------------
-    # Family status
-    # -----------------------------------------------------
-
-    family_map = {
-        "Married": 2,
-        "Single / not married": 1,
-        "Civil marriage": 2,
-        "Separated": 0,
-        "Widow": 1,
-        "Unknown": -1,
-    }
-
-    if "NAME_FAMILY_STATUS" in df.columns:
-
-        df["FAMILY_STATUS_LEVEL"] = (
-            df["NAME_FAMILY_STATUS"]
-            .astype("string")
-            .map(family_map)
-            .fillna(-1)
-            .astype("int8")
-        )
-
-    # -----------------------------------------------------
-    # Housing type
-    # -----------------------------------------------------
-
-    housing_map = {
-        "House / apartment": 3,
-        "With parents": 2,
-        "Municipal apartment": 1,
-        "Rented apartment": 1,
-        "Office apartment": 1,
-        "Co-op apartment": 2,
-    }
-
-    if "NAME_HOUSING_TYPE" in df.columns:
-
-        df["HOUSING_TYPE_LEVEL"] = (
-            df["NAME_HOUSING_TYPE"]
-            .astype("string")
-            .map(housing_map)
+            .map(education_map)
             .fillna(-1)
             .astype("int8")
         )
@@ -849,102 +766,47 @@ def create_application_features(
     Returns
     -------
     pd.DataFrame
-        DataFrame containing original and engineered features.
+        Original and engineered features.
     """
 
-    if not isinstance(df, pd.DataFrame):
-
-        raise TypeError("Input must be a pandas DataFrame.")
-
-    if df.empty:
-
-        raise ValueError("Cannot generate features from an empty DataFrame.")
-
-    if df.columns.duplicated().any():
-
-        duplicate_columns = df.columns[df.columns.duplicated()].tolist()
-
-        raise ValueError(
-            f"Input contains duplicate column names: " f"{duplicate_columns}"
-        )
+    _validate_input(df)
 
     logger.info(
-        "Starting application feature engineering. " "Initial shape: %s",
+        "Starting application feature engineering. Initial shape: %s",
         df.shape,
     )
 
-    print(f"   Initial shape: {df.shape}")
+    original_shape = df.shape
 
-    # -----------------------------------------------------
     # 1. Financial ratios
-    # -----------------------------------------------------
-
     df = create_ratios(df)
 
-    print(f"   After ratios: {df.shape}")
-
-    # -----------------------------------------------------
     # 2. Age and employment
-    # -----------------------------------------------------
-
     df = create_age_features(df)
 
-    print(f"   After age features: {df.shape}")
-
-    # -----------------------------------------------------
     # 3. External source features
-    # -----------------------------------------------------
-
     df = create_ext_source_features(df)
 
-    print(f"   After EXT_SOURCE features: {df.shape}")
-
-    # -----------------------------------------------------
     # 4. Document and contact features
-    # -----------------------------------------------------
-
     df = create_document_features(df)
 
-    print(f"   After document features: {df.shape}")
-
-    # -----------------------------------------------------
     # 5. Social features
-    # -----------------------------------------------------
-
     df = create_social_features(df)
 
-    print(f"   After social features: {df.shape}")
-
-    # -----------------------------------------------------
     # 6. Regional features
-    # -----------------------------------------------------
-
     df = create_region_features(df)
 
-    print(f"   After region features: {df.shape}")
-
-    # -----------------------------------------------------
     # 7. Ordinal encoding
-    # -----------------------------------------------------
-
     df = encode_categorical_ordinal(df)
 
-    print(f"   After ordinal encoding: {df.shape}")
-
-    # -----------------------------------------------------
-    # 8. Handle infinite values
-    # -----------------------------------------------------
-
+    # 8. Clean infinite values
     df = _clean_infinite_values(df)
 
-    # -----------------------------------------------------
     # 9. Optional categorical removal
-    # -----------------------------------------------------
-
     if drop_categorical:
 
         categorical_columns = df.select_dtypes(
-            include=["object", "category", "string"]
+            include=["object", "category", "string"],
         ).columns.tolist()
 
         categorical_columns = [
@@ -956,10 +818,10 @@ def create_application_features(
             errors="ignore",
         )
 
-        print(f"   After dropping categoricals: {df.shape}")
-
     logger.info(
-        "Application feature engineering completed. " "Final shape: %s",
+        "Application feature engineering completed. "
+        "Initial shape: %s, final shape: %s",
+        original_shape,
         df.shape,
     )
 
