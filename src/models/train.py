@@ -13,7 +13,7 @@ Features:
     - MLflow experiment tracking
     - Model evaluation and comparison
     - Best-fold model persistence
-    - Feature metadata and category vocabulary persistence
+    - Feature metadata persistence
     - Training reports
 """
 
@@ -59,7 +59,10 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 
-warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings(
+    "ignore",
+    category=FutureWarning,
+)
 
 
 # =========================================================
@@ -99,9 +102,16 @@ MISSING_CATEGORY = "__MISSING__"
 def ensure_directories() -> None:
     """Create required output directories."""
 
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-    OOF_DIR.mkdir(parents=True, exist_ok=True)
+    for directory in [
+        MODELS_DIR,
+        REPORTS_DIR,
+        OOF_DIR,
+        MLFLOW_TRACKING_DIR,
+    ]:
+        directory.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
 
 
 # =========================================================
@@ -109,13 +119,17 @@ def ensure_directories() -> None:
 # =========================================================
 
 
-def make_json_serializable(value: Any) -> Any:
+def make_json_serializable(
+    value: Any,
+) -> Any:
     """Convert NumPy and other values into JSON-compatible objects."""
 
     if isinstance(value, dict):
+
         return {str(key): make_json_serializable(val) for key, val in value.items()}
 
     if isinstance(value, (list, tuple)):
+
         return [make_json_serializable(item) for item in value]
 
     if isinstance(value, np.ndarray):
@@ -125,30 +139,52 @@ def make_json_serializable(value: Any) -> Any:
         return int(value)
 
     if isinstance(value, np.floating):
+
         if not np.isfinite(value):
             return None
+
         return float(value)
 
     if isinstance(value, np.bool_):
         return bool(value)
 
     if isinstance(value, float):
+
         if not np.isfinite(value):
             return None
+
         return value
 
     if isinstance(value, Path):
         return str(value)
 
+    if value is pd.NA:
+        return None
+
     return value
 
 
-def save_json(data: dict | list, path: Path) -> None:
-    """Save JSON safely."""
+def save_json(
+    data: dict | list,
+    path: Path,
+) -> None:
+    """Save JSON using a temporary file to avoid partial writes."""
 
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path = Path(path)
 
-    with open(path, "w", encoding="utf-8") as file:
+    path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+
+    with open(
+        temporary_path,
+        "w",
+        encoding="utf-8",
+    ) as file:
+
         json.dump(
             make_json_serializable(data),
             file,
@@ -156,10 +192,27 @@ def save_json(data: dict | list, path: Path) -> None:
             allow_nan=False,
         )
 
+    temporary_path.replace(path)
+
 
 # =========================================================
 # MLFLOW
 # =========================================================
+
+
+def setup_mlflow(
+    experiment_name: str = MLFLOW_EXPERIMENT,
+) -> None:
+    """Configure MLflow tracking."""
+
+    MLFLOW_TRACKING_DIR.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    mlflow.set_tracking_uri(MLFLOW_TRACKING_DIR.resolve().as_uri())
+
+    mlflow.set_experiment(experiment_name)
 
 
 def log_available_metrics(
@@ -178,6 +231,7 @@ def log_available_metrics(
             numeric_value = float(value)
 
             if np.isfinite(numeric_value):
+
                 mlflow.log_metric(
                     f"{prefix}{metric_name}",
                     numeric_value,
@@ -197,19 +251,28 @@ def load_features(
     path = Path(path)
 
     if not path.is_absolute():
+
         path = PROJECT_ROOT / path
 
     if not path.exists():
+
         raise FileNotFoundError(f"Training feature file not found: {path}")
 
-    logger.info("Loading features from %s", path)
+    logger.info(
+        "Loading features from %s",
+        path,
+    )
 
     df = pd.read_parquet(path)
 
     if df.empty:
+
         raise ValueError("Training dataset is empty.")
 
-    logger.info("Dataset shape: %s", df.shape)
+    logger.info(
+        "Dataset shape: %s",
+        df.shape,
+    )
 
     return df
 
@@ -226,38 +289,57 @@ def validate_dataset(
     """Validate the training dataset."""
 
     if not isinstance(df, pd.DataFrame):
+
         raise TypeError("Expected a pandas DataFrame.")
 
     if df.empty:
+
         raise ValueError("Dataset cannot be empty.")
 
     if df.columns.duplicated().any():
+
         duplicates = df.columns[df.columns.duplicated()].tolist()
 
         raise ValueError(f"Duplicate columns detected: {duplicates}")
 
     if target_col not in df.columns:
+
         raise ValueError(f"Target column '{target_col}' is missing.")
 
     if df[target_col].isna().any():
+
         raise ValueError("Target column contains missing values.")
 
-    unique_targets = set(df[target_col].unique())
+    target = pd.to_numeric(
+        df[target_col],
+        errors="coerce",
+    )
+
+    if target.isna().any():
+
+        raise ValueError("Target column contains non-numeric values.")
+
+    unique_targets = set(target.unique())
 
     if unique_targets != {0, 1}:
-        raise ValueError(f"Target must contain both 0 and 1. Found: {unique_targets}")
+
+        raise ValueError(
+            "Target must contain exactly 0 and 1. " f"Found: {unique_targets}"
+        )
 
     if ID_COLUMN in df.columns:
 
         if df[ID_COLUMN].isna().any():
+
             raise ValueError(f"{ID_COLUMN} contains missing values.")
 
         if df[ID_COLUMN].duplicated().any():
+
             raise ValueError(f"Duplicate applicant IDs found in {ID_COLUMN}.")
 
     logger.info(
         "Dataset validation successful. Positive rate: %.4f",
-        df[target_col].mean(),
+        target.mean(),
     )
 
 
@@ -271,7 +353,13 @@ def get_categorical_columns(
 ) -> list[str]:
     """Identify categorical and string columns."""
 
-    return X.select_dtypes(include=["object", "category", "string"]).columns.tolist()
+    return X.select_dtypes(
+        include=[
+            "object",
+            "category",
+            "string",
+        ]
+    ).columns.tolist()
 
 
 def normalize_categorical_features(
@@ -279,11 +367,12 @@ def normalize_categorical_features(
     categories: dict[str, list[str]] | None = None,
 ) -> tuple[pd.DataFrame, dict[str, list[str]]]:
     """
-    Convert categorical columns into pandas categorical dtype.
+    Convert categorical features into pandas categorical dtype.
 
-    A consistent category vocabulary is used across all folds.
+    A consistent category vocabulary is maintained.
 
-    This is important for XGBoost native categorical support.
+    The missing category token is always included so that
+    unseen categories can safely be mapped to it.
     """
 
     X = X.copy()
@@ -291,40 +380,53 @@ def normalize_categorical_features(
     categorical_columns = get_categorical_columns(X)
 
     if categories is None:
+
         categories = {}
 
         for column in categorical_columns:
 
             values = X[column].astype("string").fillna(MISSING_CATEGORY).astype(str)
 
-            categories[column] = sorted(values.unique().tolist())
+            categories[column] = sorted(
+                set(values.unique().tolist()) | {MISSING_CATEGORY}
+            )
 
     for column in categorical_columns:
 
         if column not in categories:
+
             raise ValueError(f"Category vocabulary missing for '{column}'.")
+
+        vocabulary = list(
+            dict.fromkeys(
+                [str(value) for value in categories[column]] + [MISSING_CATEGORY]
+            )
+        )
 
         values = X[column].astype("string").fillna(MISSING_CATEGORY).astype(str)
 
-        unknown_values = set(values.unique()) - set(categories[column])
+        unknown_values = set(values.unique()) - set(vocabulary)
 
         if unknown_values:
+
             logger.warning(
                 "Unknown categories in %s: %s. "
-                "They will be replaced with the missing category.",
+                "Mapping them to the missing category.",
                 column,
                 list(unknown_values)[:10],
             )
 
             values = values.where(
-                values.isin(categories[column]),
+                values.isin(vocabulary),
                 MISSING_CATEGORY,
             )
 
         X[column] = pd.Categorical(
             values,
-            categories=categories[column],
+            categories=vocabulary,
         )
+
+        categories[column] = vocabulary
 
     return X, categories
 
@@ -352,8 +454,11 @@ def get_feature_defaults(
             values = X[column].astype("string").dropna()
 
             if values.empty:
+
                 defaults[column] = MISSING_CATEGORY
+
             else:
+
                 mode = values.mode()
 
                 defaults[column] = (
@@ -375,6 +480,67 @@ def get_feature_defaults(
 
 
 # =========================================================
+# FEATURE VALIDATION
+# =========================================================
+
+
+def validate_features(
+    X: pd.DataFrame,
+) -> None:
+    """Validate the model feature matrix."""
+
+    if not isinstance(X, pd.DataFrame):
+
+        raise TypeError("Feature matrix must be a pandas DataFrame.")
+
+    if X.empty:
+
+        raise ValueError("Feature matrix is empty.")
+
+    if X.columns.duplicated().any():
+
+        raise ValueError("Duplicate feature names detected.")
+
+    if X.isna().all().any():
+
+        empty_columns = X.columns[X.isna().all()].tolist()
+
+        raise ValueError(f"Entirely missing features: {empty_columns}")
+
+    numeric_columns = X.select_dtypes(include=[np.number]).columns
+
+    if len(numeric_columns):
+
+        numeric_values = X[numeric_columns].to_numpy(
+            dtype=np.float64,
+            na_value=np.nan,
+        )
+
+        if np.isinf(numeric_values).any():
+
+            raise ValueError("Feature matrix contains infinite values.")
+
+    unsupported_columns = []
+
+    for column in X.columns:
+
+        dtype = X[column].dtype
+
+        if pd.api.types.is_datetime64_any_dtype(
+            dtype
+        ) or pd.api.types.is_timedelta64_dtype(dtype):
+
+            unsupported_columns.append(column)
+
+    if unsupported_columns:
+
+        raise ValueError(
+            "Datetime and timedelta features must be "
+            f"engineered before training: {unsupported_columns}"
+        )
+
+
+# =========================================================
 # DATA PREPARATION
 # =========================================================
 
@@ -390,30 +556,36 @@ def prepare_data(
         - Target column
         - Applicant ID
 
-    Normalizes categorical features using a fixed vocabulary.
+    Normalizes categorical features.
     """
 
-    validate_dataset(df, target_col)
+    validate_dataset(
+        df,
+        target_col,
+    )
 
-    drop_columns = [target_col]
+    drop_columns = [
+        target_col,
+    ]
 
     if ID_COLUMN in df.columns:
+
         drop_columns.append(ID_COLUMN)
 
     X = df.drop(columns=drop_columns).copy()
 
-    y = df[target_col].to_numpy(dtype=np.int32)
+    y = pd.to_numeric(
+        df[target_col],
+        errors="raise",
+    ).to_numpy(dtype=np.int32)
 
     if X.empty:
+
         raise ValueError("No features available for training.")
 
     if X.columns.duplicated().any():
+
         raise ValueError("Duplicate feature names detected.")
-
-    if X.isna().all().any():
-        empty_columns = X.columns[X.isna().all()].tolist()
-
-        raise ValueError(f"Entirely missing features: {empty_columns}")
 
     X, _ = normalize_categorical_features(X)
 
@@ -437,35 +609,18 @@ def prepare_data(
     return X, y
 
 
-def validate_features(X: pd.DataFrame) -> None:
-    """Validate the model feature matrix."""
-
-    if X.empty:
-        raise ValueError("Feature matrix is empty.")
-
-    if X.columns.duplicated().any():
-        raise ValueError("Duplicate feature names detected.")
-
-    numeric_columns = X.select_dtypes(include=[np.number]).columns
-
-    if len(numeric_columns):
-
-        numeric_values = X[numeric_columns].to_numpy(dtype=np.float64)
-
-        if np.isinf(numeric_values).any():
-            raise ValueError("Feature matrix contains infinite values.")
-
-
 # =========================================================
 # MODEL PARAMETERS
 # =========================================================
 
 
 def get_lgbm_params() -> dict[str, Any]:
+    """LightGBM configuration."""
 
     return {
         "objective": "binary",
         "metric": "auc",
+        "boosting_type": "gbdt",
         "learning_rate": 0.05,
         "num_leaves": 31,
         "max_depth": -1,
@@ -484,6 +639,7 @@ def get_lgbm_params() -> dict[str, Any]:
 
 
 def get_xgb_params() -> dict[str, Any]:
+    """XGBoost configuration."""
 
     return {
         "objective": "binary:logistic",
@@ -506,6 +662,7 @@ def get_xgb_params() -> dict[str, Any]:
 
 
 def get_catboost_params() -> dict[str, Any]:
+    """CatBoost configuration."""
 
     return {
         "iterations": 1000,
@@ -528,10 +685,10 @@ def get_catboost_params() -> dict[str, Any]:
 
 
 def train_lgbm(
-    X_train,
-    y_train,
-    X_val,
-    y_val,
+    X_train: pd.DataFrame,
+    y_train: np.ndarray,
+    X_val: pd.DataFrame,
+    y_val: np.ndarray,
 ):
     """Train LightGBM with early stopping."""
 
@@ -555,10 +712,10 @@ def train_lgbm(
 
 
 def train_xgb(
-    X_train,
-    y_train,
-    X_val,
-    y_val,
+    X_train: pd.DataFrame,
+    y_train: np.ndarray,
+    X_val: pd.DataFrame,
+    y_val: np.ndarray,
 ):
     """Train XGBoost with native categorical support."""
 
@@ -599,10 +756,10 @@ def prepare_catboost_data(
 
 
 def train_catboost(
-    X_train,
-    y_train,
-    X_val,
-    y_val,
+    X_train: pd.DataFrame,
+    y_train: np.ndarray,
+    X_val: pd.DataFrame,
+    y_val: np.ndarray,
 ):
     """Train CatBoost with categorical feature support."""
 
@@ -615,7 +772,10 @@ def train_catboost(
     model.fit(
         X_train_cb,
         y_train,
-        eval_set=(X_val_cb, y_val),
+        eval_set=(
+            X_val_cb,
+            y_val,
+        ),
         cat_features=categorical_columns,
         use_best_model=True,
     )
@@ -648,13 +808,14 @@ def get_positive_class_probabilities(
 ) -> np.ndarray:
     """Extract probabilities for positive class 1."""
 
-    probabilities = model.predict_proba(X)
+    probabilities = np.asarray(model.predict_proba(X))
 
     classes = np.asarray(model.classes_)
 
     positive_indices = np.where(classes == 1)[0]
 
     if len(positive_indices) != 1:
+
         raise ValueError("Model does not contain exactly one positive class.")
 
     predictions = probabilities[
@@ -663,7 +824,12 @@ def get_positive_class_probabilities(
     ]
 
     if not np.all(np.isfinite(predictions)):
+
         raise ValueError("Invalid prediction probabilities generated.")
+
+    if np.any((predictions < 0) | (predictions > 1)):
+
+        raise ValueError("Prediction probabilities must be between 0 and 1.")
 
     return predictions.astype(np.float64)
 
@@ -675,11 +841,16 @@ def predict_model(
 ) -> np.ndarray:
     """Generate positive-class probabilities."""
 
+    if model_name not in MODEL_TRAINERS:
+
+        raise ValueError(f"Unsupported model: {model_name}")
+
     if model_name == "CatBoost":
 
         X_pred, _ = prepare_catboost_data(X)
 
     else:
+
         X_pred = X
 
     return get_positive_class_probabilities(
@@ -732,6 +903,80 @@ def build_feature_metadata(
 
 
 # =========================================================
+# CROSS-VALIDATION VALIDATION
+# =========================================================
+
+
+def validate_training_inputs(
+    model_name: str,
+    X: pd.DataFrame,
+    y: np.ndarray,
+    applicant_ids: np.ndarray | None,
+    n_folds: int,
+) -> np.ndarray:
+    """Validate inputs before starting cross-validation."""
+
+    if model_name not in MODEL_TRAINERS:
+
+        raise ValueError(f"Unsupported model: {model_name}")
+
+    y = np.asarray(y)
+
+    if y.ndim != 1:
+
+        raise ValueError("Target must be a one-dimensional array.")
+
+    if len(X) != len(y):
+
+        raise ValueError("Feature and target length mismatch.")
+
+    if not np.isin(
+        y,
+        [0, 1],
+    ).all():
+
+        raise ValueError("Target must contain only binary values 0 and 1.")
+
+    y = y.astype(np.int32)
+
+    if n_folds < 2:
+
+        raise ValueError("n_folds must be at least 2.")
+
+    class_counts = np.bincount(
+        y,
+        minlength=2,
+    )
+
+    if np.min(class_counts) < n_folds:
+
+        raise ValueError(
+            "Each target class must contain at least "
+            f"{n_folds} samples. Found: {class_counts.tolist()}"
+        )
+
+    if applicant_ids is not None:
+
+        applicant_ids = np.asarray(applicant_ids)
+
+        if len(applicant_ids) != len(y):
+
+            raise ValueError("Applicant ID length mismatch.")
+
+        if pd.isna(applicant_ids).any():
+
+            raise ValueError("Applicant IDs contain missing values.")
+
+        if pd.Series(applicant_ids).duplicated().any():
+
+            raise ValueError("Applicant IDs contain duplicates.")
+
+    validate_features(X)
+
+    return y
+
+
+# =========================================================
 # CROSS-VALIDATION TRAINING
 # =========================================================
 
@@ -756,21 +1001,13 @@ def train_model_cv(
         - MLflow artifacts
     """
 
-    if model_name not in MODEL_TRAINERS:
-        raise ValueError(f"Unsupported model: {model_name}")
-
-    if len(X) != len(y):
-        raise ValueError("Feature and target length mismatch.")
-
-    if n_folds < 2:
-        raise ValueError("n_folds must be at least 2.")
-
-    class_counts = np.bincount(y)
-
-    if len(class_counts) < 2 or np.min(class_counts) < n_folds:
-        raise ValueError("Each class must contain at least n_folds samples.")
-
-    validate_features(X)
+    y = validate_training_inputs(
+        model_name=model_name,
+        X=X,
+        y=y,
+        applicant_ids=applicant_ids,
+        n_folds=n_folds,
+    )
 
     ensure_directories()
 
@@ -780,9 +1017,7 @@ def train_model_cv(
         n_folds,
     )
 
-    mlflow.set_tracking_uri(MLFLOW_TRACKING_DIR.as_uri())
-
-    mlflow.set_experiment(mlflow_exp)
+    setup_mlflow(mlflow_exp)
 
     skf = StratifiedKFold(
         n_splits=n_folds,
@@ -790,8 +1025,9 @@ def train_model_cv(
         random_state=seed,
     )
 
-    oof_predictions = np.zeros(
+    oof_predictions = np.full(
         len(X),
+        np.nan,
         dtype=np.float64,
     )
 
@@ -801,6 +1037,7 @@ def train_model_cv(
     )
 
     fold_metrics = []
+
     fold_models = []
 
     params = MODEL_PARAMETERS[model_name]()
@@ -809,9 +1046,9 @@ def train_model_cv(
 
     with mlflow.start_run(run_name=model_name) as run:
 
-        # ---------------------------------------------
+        # -------------------------------------------------
         # Log parameters
-        # ---------------------------------------------
+        # -------------------------------------------------
 
         mlflow.log_params(
             {
@@ -835,9 +1072,9 @@ def train_model_cv(
             }
         )
 
-        # ---------------------------------------------
+        # -------------------------------------------------
         # Cross-validation
-        # ---------------------------------------------
+        # -------------------------------------------------
 
         for fold, (train_idx, val_idx) in enumerate(
             skf.split(X, y),
@@ -852,9 +1089,11 @@ def train_model_cv(
             )
 
             X_train = X.iloc[train_idx].copy()
+
             X_val = X.iloc[val_idx].copy()
 
             y_train = y[train_idx]
+
             y_val = y[val_idx]
 
             model = MODEL_TRAINERS[model_name](
@@ -870,7 +1109,12 @@ def train_model_cv(
                 model_name,
             )
 
+            if len(val_predictions) != len(val_idx):
+
+                raise RuntimeError(f"Fold {fold} prediction length mismatch.")
+
             oof_predictions[val_idx] = val_predictions
+
             prediction_assigned[val_idx] = True
 
             metrics = evaluate_model(
@@ -879,6 +1123,7 @@ def train_model_cv(
             )
 
             fold_metrics.append(metrics)
+
             fold_models.append(model)
 
             print_metrics(
@@ -899,19 +1144,21 @@ def train_model_cv(
                 metrics.get("ks"),
             )
 
-        # ---------------------------------------------
+        # -------------------------------------------------
         # Validate OOF predictions
-        # ---------------------------------------------
+        # -------------------------------------------------
 
         if not prediction_assigned.all():
+
             raise RuntimeError("Some observations did not receive OOF predictions.")
 
         if not np.all(np.isfinite(oof_predictions)):
+
             raise RuntimeError("OOF predictions contain invalid values.")
 
-        # ---------------------------------------------
+        # -------------------------------------------------
         # Overall OOF evaluation
-        # ---------------------------------------------
+        # -------------------------------------------------
 
         oof_metrics = evaluate_model(
             y,
@@ -937,9 +1184,9 @@ def train_model_cv(
             float(training_time_minutes),
         )
 
-        # ---------------------------------------------
+        # -------------------------------------------------
         # Save OOF predictions
-        # ---------------------------------------------
+        # -------------------------------------------------
 
         oof_data = pd.DataFrame(
             {
@@ -950,9 +1197,6 @@ def train_model_cv(
 
         if applicant_ids is not None:
 
-            if len(applicant_ids) != len(y):
-                raise ValueError("Applicant ID length mismatch.")
-
             oof_data.insert(
                 0,
                 ID_COLUMN,
@@ -961,23 +1205,28 @@ def train_model_cv(
 
         oof_path = OOF_DIR / f"{model_name.lower()}_oof.parquet"
 
+        temporary_oof_path = oof_path.with_suffix(".tmp.parquet")
+
         oof_data.to_parquet(
-            oof_path,
+            temporary_oof_path,
             index=False,
         )
+
+        temporary_oof_path.replace(oof_path)
 
         mlflow.log_artifact(
             str(oof_path),
             artifact_path="oof_predictions",
         )
 
-        # ---------------------------------------------
+        # -------------------------------------------------
         # Select best fold model
-        # ---------------------------------------------
+        # -------------------------------------------------
 
         fold_auc_scores = [metrics.get("roc_auc") for metrics in fold_metrics]
 
-        if any(score is None for score in fold_auc_scores):
+        if any(score is None or not np.isfinite(score) for score in fold_auc_scores):
+
             raise RuntimeError("Cannot select best fold: ROC-AUC unavailable.")
 
         best_fold_idx = int(np.argmax(fold_auc_scores))
@@ -986,26 +1235,30 @@ def train_model_cv(
 
         best_fold_auc = float(fold_auc_scores[best_fold_idx])
 
-        # ---------------------------------------------
+        # -------------------------------------------------
         # Save model
-        # ---------------------------------------------
+        # -------------------------------------------------
 
         model_path = MODELS_DIR / f"{model_name.lower()}_model.pkl"
 
+        temporary_model_path = model_path.with_suffix(".tmp")
+
         joblib.dump(
             best_model,
-            model_path,
+            temporary_model_path,
             compress=3,
         )
+
+        temporary_model_path.replace(model_path)
 
         logger.info(
             "Saved model: %s",
             model_path,
         )
 
-        # ---------------------------------------------
+        # -------------------------------------------------
         # Save metadata
-        # ---------------------------------------------
+        # -------------------------------------------------
 
         _, categories = normalize_categorical_features(X)
 
@@ -1032,9 +1285,9 @@ def train_model_cv(
             metadata_path,
         )
 
-        # ---------------------------------------------
+        # -------------------------------------------------
         # MLflow model logging
-        # ---------------------------------------------
+        # -------------------------------------------------
 
         try:
 
@@ -1054,11 +1307,13 @@ def train_model_cv(
 
         except Exception:
 
-            logger.exception("MLflow model logging failed.")
+            logger.exception(
+                "MLflow model logging failed. " "The local model has still been saved."
+            )
 
-        # ---------------------------------------------
+        # -------------------------------------------------
         # Run information
-        # ---------------------------------------------
+        # -------------------------------------------------
 
         run_id = run.info.run_id
 
@@ -1093,6 +1348,7 @@ def compare_trained_models(
     """Compare trained models using OOF ROC-AUC."""
 
     if not results:
+
         raise ValueError("No model results available.")
 
     metrics_by_model = {
@@ -1102,10 +1358,14 @@ def compare_trained_models(
     compare_metrics(metrics_by_model)
 
     valid_results = [
-        result for result in results if result["oof_metrics"].get("roc_auc") is not None
+        result
+        for result in results
+        if result["oof_metrics"].get("roc_auc") is not None
+        and np.isfinite(result["oof_metrics"]["roc_auc"])
     ]
 
     if not valid_results:
+
         raise RuntimeError("No model has a valid ROC-AUC score.")
 
     return max(
@@ -1200,6 +1460,7 @@ def main() -> None:
     applicant_ids = None
 
     if ID_COLUMN in df.columns:
+
         applicant_ids = df[ID_COLUMN].to_numpy()
 
     X, y = prepare_data(df)
@@ -1238,14 +1499,14 @@ def main() -> None:
 
     print(f"\nBEST MODEL: {best_model['model_name']}")
 
-    print(f"OOF ROC-AUC: " f"{best_model['oof_metrics']['roc_auc']:.6f}")
+    print("OOF ROC-AUC: " f"{best_model['oof_metrics']['roc_auc']:.6f}")
 
     print(
-        f"OOF Average Precision: "
+        "OOF Average Precision: "
         f"{best_model['oof_metrics']['average_precision']:.6f}"
     )
 
-    print(f"OOF KS: " f"{best_model['oof_metrics']['ks']:.6f}")
+    print("OOF KS: " f"{best_model['oof_metrics']['ks']:.6f}")
 
     save_model_comparison(
         results,
@@ -1260,7 +1521,7 @@ def main() -> None:
 
     print(f"Model path: {best_model['best_model_path']}")
 
-    print(f"Comparison report: " f"{REPORTS_DIR / 'model_comparison.json'}")
+    print("Comparison report: " f"{REPORTS_DIR / 'model_comparison.json'}")
 
 
 if __name__ == "__main__":

@@ -5,19 +5,12 @@ Pipeline:
     1. Load application train/test data.
     2. Generate application-level features.
     3. Generate shared auxiliary features.
-    4. Merge all engineered features.
+    4. Merge auxiliary features.
     5. Validate feature integrity.
-    6. Optimize memory usage.
-    7. Save engineered features to Parquet.
-    8. Generate feature schema metadata.
-
-Auxiliary tables:
-    - Bureau
-    - Bureau Balance
-    - Previous Applications
-    - POS_CASH Balance
-    - Installments Payments
-    - Credit Card Balance
+    6. Synchronize train/test feature schemas.
+    7. Optimize memory usage.
+    8. Save engineered datasets to Parquet.
+    9. Generate feature schema metadata.
 """
 
 from __future__ import annotations
@@ -59,9 +52,9 @@ from src.features.other_tables_features import (
     create_other_tables_features,
 )
 
-# ---------------------------------------------------------
-# Logging Configuration
-# ---------------------------------------------------------
+# ============================================================
+# LOGGING
+# ============================================================
 
 logging.basicConfig(
     level=logging.INFO,
@@ -73,43 +66,47 @@ logger = logging.getLogger(__name__)
 console = Console()
 
 
-# ---------------------------------------------------------
-# Constants
-# ---------------------------------------------------------
+# ============================================================
+# CONSTANTS
+# ============================================================
 
 ID_COLUMN = "SK_ID_CURR"
 
 TARGET_COLUMN = "TARGET"
 
-SUPPORTED_SPLITS = {
-    "train",
-    "test",
-}
+SUPPORTED_SPLITS = {"train", "test"}
 
 
-# ---------------------------------------------------------
-# Feature Pipeline
-# ---------------------------------------------------------
+# ============================================================
+# FEATURE PIPELINE
+# ============================================================
 
 
 class FeaturePipeline:
     """
     End-to-end feature engineering pipeline.
 
-    Builds application features and merges aggregated
-    auxiliary features for train and test datasets.
+    Generates application and auxiliary features,
+    merges them, validates the resulting datasets,
+    and saves train/test feature matrices.
     """
 
     def __init__(
         self,
-        config: Optional[dict] = None,
+        config: Optional[dict[str, Any]] = None,
     ) -> None:
 
-        self.config = config or load_config()
+        self.config = config if config is not None else load_config()
 
-        self.raw_dir = Path(self.config["paths"]["data"]["raw"])
+        try:
+            data_paths = self.config["paths"]["data"]
 
-        self.features_dir = Path(self.config["paths"]["data"]["features"])
+            self.raw_dir = Path(data_paths["raw"])
+
+            self.features_dir = Path(data_paths["features"])
+
+        except KeyError as exc:
+            raise KeyError(f"Missing required data path configuration: {exc}") from exc
 
         self.reports_dir = Path(
             self.config["paths"].get(
@@ -128,7 +125,7 @@ class FeaturePipeline:
             exist_ok=True,
         )
 
-        # Shared auxiliary feature caches
+        # Cached auxiliary features.
         self._bureau_feat: Optional[pd.DataFrame] = None
 
         self._prev_feat: Optional[pd.DataFrame] = None
@@ -141,28 +138,22 @@ class FeaturePipeline:
 
         logger.info("FeaturePipeline initialized.")
 
-        logger.info(
-            "Raw data directory: %s",
-            self.raw_dir,
-        )
+        logger.info("Raw data directory: %s", self.raw_dir)
 
-        logger.info(
-            "Features directory: %s",
-            self.features_dir,
-        )
+        logger.info("Features directory: %s", self.features_dir)
 
-    # -----------------------------------------------------
-    # General Validation Helpers
-    # -----------------------------------------------------
+        logger.info("Reports directory: %s", self.reports_dir)
+
+    # ========================================================
+    # VALIDATION HELPERS
+    # ========================================================
 
     @staticmethod
     def _validate_dataframe(
         df: pd.DataFrame,
         name: str,
     ) -> None:
-        """
-        Validate a feature DataFrame.
-        """
+        """Validate DataFrame structure and applicant IDs."""
 
         if not isinstance(df, pd.DataFrame):
             raise TypeError(f"{name} must be a pandas DataFrame.")
@@ -170,32 +161,30 @@ class FeaturePipeline:
         if df.empty:
             raise ValueError(f"{name} is empty.")
 
-        if ID_COLUMN not in df.columns:
-            raise ValueError(f"{name} does not contain {ID_COLUMN}.")
-
-        if df[ID_COLUMN].isna().any():
-            raise ValueError(f"{name} contains missing applicant IDs.")
-
         if df.columns.duplicated().any():
 
             duplicates = df.columns[df.columns.duplicated()].tolist()
 
             raise ValueError(f"{name} contains duplicate columns: {duplicates}")
 
+        if ID_COLUMN not in df.columns:
+            raise ValueError(f"{name} does not contain {ID_COLUMN}.")
+
+        if df[ID_COLUMN].isna().any():
+            raise ValueError(f"{name} contains missing applicant IDs.")
+
     @staticmethod
     def _validate_unique_ids(
         df: pd.DataFrame,
         name: str,
     ) -> None:
-        """
-        Ensure one row per applicant.
-        """
+        """Ensure one row per applicant."""
 
         duplicate_count = int(df[ID_COLUMN].duplicated().sum())
 
-        if duplicate_count > 0:
+        if duplicate_count:
             raise ValueError(
-                f"{name} contains {duplicate_count:,} " f"duplicate applicant IDs."
+                f"{name} contains {duplicate_count:,} " "duplicate applicant IDs."
             )
 
     @staticmethod
@@ -204,10 +193,10 @@ class FeaturePipeline:
         name: str,
     ) -> None:
         """
-        Detect infinite values in numeric features.
+        Detect infinite values in numeric columns.
 
-        Missing values are allowed because they are common
-        in the Home Credit dataset.
+        Missing values are allowed because they are
+        common in the Home Credit dataset.
         """
 
         numeric_df = df.select_dtypes(include=[np.number])
@@ -222,14 +211,40 @@ class FeaturePipeline:
 
         infinite_count = int(np.isinf(values).sum())
 
-        if infinite_count > 0:
+        if infinite_count:
+
             raise ValueError(
                 f"{name} contains {infinite_count:,} " "infinite numeric values."
             )
 
-    # -----------------------------------------------------
-    # Auxiliary Feature Validation
-    # -----------------------------------------------------
+    @staticmethod
+    def _validate_target(
+        df: pd.DataFrame,
+    ) -> None:
+        """Validate binary target values in training data."""
+
+        if TARGET_COLUMN not in df.columns:
+            raise ValueError(f"Training dataset is missing {TARGET_COLUMN}.")
+
+        target = df[TARGET_COLUMN]
+
+        if target.isna().any():
+            raise ValueError("Training target contains missing values.")
+
+        invalid_values = set(target.unique()) - {0, 1}
+
+        if invalid_values:
+            raise ValueError(
+                "Target must contain only binary values 0 and 1. "
+                f"Found: {list(invalid_values)[:10]}"
+            )
+
+        if target.nunique() != 2:
+            raise ValueError("Training target must contain both classes: 0 and 1.")
+
+    # ========================================================
+    # AUXILIARY FEATURE VALIDATION
+    # ========================================================
 
     def _validate_auxiliary_features(
         self,
@@ -237,10 +252,10 @@ class FeaturePipeline:
         name: str,
     ) -> pd.DataFrame:
         """
-        Validate aggregated auxiliary feature tables.
+        Validate aggregated auxiliary features.
 
-        Each auxiliary table must contain exactly one row
-        per applicant.
+        Each auxiliary DataFrame must have exactly one
+        row per applicant.
         """
 
         self._validate_dataframe(
@@ -258,145 +273,152 @@ class FeaturePipeline:
             name,
         )
 
-        if df.columns.tolist().count(ID_COLUMN) != 1:
-            raise ValueError(f"{name} must contain exactly one {ID_COLUMN} column.")
-
         return df
 
-    # -----------------------------------------------------
-    # Build Shared Auxiliary Features
-    # -----------------------------------------------------
+    # ========================================================
+    # BUILD SHARED AUXILIARY FEATURES
+    # ========================================================
 
     def _build_shared_features(self) -> None:
         """
-        Build auxiliary features once.
+        Generate auxiliary features once.
 
-        Shared features are cached and reused for both
-        train and test datasets.
+        Results are cached and reused for train and test.
         """
 
         if self._shared_features_built:
+
             logger.info("Using cached auxiliary features.")
+
             return
 
         console.print("\n[bold cyan]BUILDING SHARED AUXILIARY FEATURES[/bold cyan]")
 
         start_time = time.time()
 
-        # -------------------------------------------------
-        # Bureau Features
-        # -------------------------------------------------
+        try:
 
-        console.print("\n[cyan]1. Building Bureau Features[/cyan]")
+            # ------------------------------------------------
+            # Bureau
+            # ------------------------------------------------
 
-        bureau = load_supplementary(
-            "bureau",
-            self.config,
-        )
+            console.print("\n[cyan]1. Building Bureau Features[/cyan]")
 
-        bureau_balance = load_supplementary(
-            "bureau_balance",
-            self.config,
-        )
+            bureau = load_supplementary(
+                "bureau",
+                self.config,
+            )
 
-        self._bureau_feat = create_bureau_features(
-            bureau,
-            bureau_balance,
-        )
+            bureau_balance = load_supplementary(
+                "bureau_balance",
+                self.config,
+            )
 
-        self._bureau_feat = self._validate_auxiliary_features(
-            self._bureau_feat,
-            "Bureau features",
-        )
+            self._bureau_feat = create_bureau_features(
+                bureau,
+                bureau_balance,
+            )
 
-        console.print(f"   Bureau features: {self._bureau_feat.shape}")
+            self._bureau_feat = self._validate_auxiliary_features(
+                self._bureau_feat,
+                "Bureau features",
+            )
 
-        # -------------------------------------------------
-        # Previous Application Features
-        # -------------------------------------------------
+            console.print(f"   Bureau features: {self._bureau_feat.shape}")
 
-        console.print("\n[cyan]2. Building Previous Application Features[/cyan]")
+            # ------------------------------------------------
+            # Previous Applications
+            # ------------------------------------------------
 
-        previous_applications = load_supplementary(
-            "previous_application",
-            self.config,
-        )
+            console.print("\n[cyan]2. Building Previous Application Features[/cyan]")
 
-        self._prev_feat = create_previous_loan_features(previous_applications)
+            previous_applications = load_supplementary(
+                "previous_application",
+                self.config,
+            )
 
-        self._prev_feat = self._validate_auxiliary_features(
-            self._prev_feat,
-            "Previous application features",
-        )
+            self._prev_feat = create_previous_loan_features(previous_applications)
 
-        console.print(f"   Previous application features: {self._prev_feat.shape}")
+            self._prev_feat = self._validate_auxiliary_features(
+                self._prev_feat,
+                "Previous application features",
+            )
 
-        # -------------------------------------------------
-        # POS, Installments and Credit Card Features
-        # -------------------------------------------------
+            console.print(f"   Previous application features: {self._prev_feat.shape}")
 
-        console.print(
-            "\n[cyan]3. Building POS, Installments and Credit Card Features[/cyan]"
-        )
+            # ------------------------------------------------
+            # POS, Installments and Credit Card
+            # ------------------------------------------------
 
-        pos_cash = load_supplementary(
-            "pos_cash_balance",
-            self.config,
-        )
+            console.print(
+                "\n[cyan]3. Building POS, Installments and Credit Card Features[/cyan]"
+            )
 
-        installments = load_supplementary(
-            "installments_payments",
-            self.config,
-        )
+            pos_cash = load_supplementary(
+                "pos_cash_balance",
+                self.config,
+            )
 
-        credit_card = load_supplementary(
-            "credit_card_balance",
-            self.config,
-        )
+            installments = load_supplementary(
+                "installments_payments",
+                self.config,
+            )
 
-        self._other_feat = create_other_tables_features(
-            pos_cash,
-            installments,
-            credit_card,
-        )
+            credit_card = load_supplementary(
+                "credit_card_balance",
+                self.config,
+            )
 
-        self._other_feat = self._validate_auxiliary_features(
-            self._other_feat,
-            "Other auxiliary features",
-        )
+            self._other_feat = create_other_tables_features(
+                pos_cash,
+                installments,
+                credit_card,
+            )
 
-        console.print(f"   Other auxiliary features: {self._other_feat.shape}")
+            self._other_feat = self._validate_auxiliary_features(
+                self._other_feat,
+                "Other auxiliary features",
+            )
 
-        # -------------------------------------------------
-        # Complete Shared Feature Validation
-        # -------------------------------------------------
+            console.print(f"   Other auxiliary features: {self._other_feat.shape}")
 
-        self._shared_features_built = True
+            self._shared_build_time = time.time() - start_time
 
-        self._shared_build_time = time.time() - start_time
+            self._shared_features_built = True
 
-        console.print(
-            "\n[bold green]Shared auxiliary features successfully built.[/bold green]"
-        )
+            console.print(
+                "\n[bold green]Shared auxiliary features successfully built.[/bold green]"
+            )
 
-        logger.info(
-            "Shared feature generation completed in %.2f seconds.",
-            self._shared_build_time,
-        )
+            logger.info(
+                "Shared feature generation completed in %.2f seconds.",
+                self._shared_build_time,
+            )
 
-    # -----------------------------------------------------
-    # Check Feature Name Overlap
-    # -----------------------------------------------------
+        except Exception:
+
+            # Do not leave partially built caches.
+            self._bureau_feat = None
+
+            self._prev_feat = None
+
+            self._other_feat = None
+
+            self._shared_features_built = False
+
+            logger.exception("Failed to build auxiliary features.")
+
+            raise
+
+    # ========================================================
+    # FEATURE COLLISION VALIDATION
+    # ========================================================
 
     def _check_feature_overlaps(
         self,
         main_df: pd.DataFrame,
     ) -> None:
-        """
-        Detect feature-name collisions before merging.
-
-        Prevents unexpected _x and _y columns.
-        """
+        """Detect duplicate feature names before merging."""
 
         feature_tables = {
             "bureau": self._bureau_feat,
@@ -422,9 +444,9 @@ class FeaturePipeline:
 
             existing_columns.update(auxiliary_columns)
 
-    # -----------------------------------------------------
-    # Merge Features
-    # -----------------------------------------------------
+    # ========================================================
+    # MERGE FEATURES
+    # ========================================================
 
     def _merge_features(
         self,
@@ -433,8 +455,7 @@ class FeaturePipeline:
         """
         Merge application and auxiliary feature tables.
 
-        Uses many-to-one validation to prevent row
-        multiplication.
+        Uses many-to-one validation to prevent row multiplication.
         """
 
         original_rows = len(main_df)
@@ -442,18 +463,9 @@ class FeaturePipeline:
         self._check_feature_overlaps(main_df)
 
         feature_tables = [
-            (
-                "Bureau",
-                self._bureau_feat,
-            ),
-            (
-                "Previous Applications",
-                self._prev_feat,
-            ),
-            (
-                "Other Tables",
-                self._other_feat,
-            ),
+            ("Bureau", self._bureau_feat),
+            ("Previous Applications", self._prev_feat),
+            ("Other Tables", self._other_feat),
         ]
 
         for table_name, feature_df in feature_tables:
@@ -472,6 +484,7 @@ class FeaturePipeline:
             )
 
             if len(main_df) != original_rows:
+
                 raise RuntimeError(
                     f"Row count changed after merging {table_name}. "
                     f"Expected {original_rows}, got {len(main_df)}."
@@ -481,9 +494,9 @@ class FeaturePipeline:
 
         return main_df
 
-    # -----------------------------------------------------
-    # Build Single Split
-    # -----------------------------------------------------
+    # ========================================================
+    # BUILD SINGLE DATA SPLIT
+    # ========================================================
 
     def build_split(
         self,
@@ -495,7 +508,7 @@ class FeaturePipeline:
         Parameters
         ----------
         split:
-            Either 'train' or 'test'.
+            'train' or 'test'.
 
         Returns
         -------
@@ -506,6 +519,7 @@ class FeaturePipeline:
         split = str(split).strip().lower()
 
         if split not in SUPPORTED_SPLITS:
+
             raise ValueError(
                 f"Invalid split '{split}'. "
                 f"Supported values: {sorted(SUPPORTED_SPLITS)}"
@@ -519,9 +533,9 @@ class FeaturePipeline:
 
         start_time = time.time()
 
-        # -------------------------------------------------
-        # Load Main Application Dataset
-        # -------------------------------------------------
+        # ------------------------------------------------
+        # Load application data
+        # ------------------------------------------------
 
         console.print("\n[cyan]Loading application data...[/cyan]")
 
@@ -529,9 +543,14 @@ class FeaturePipeline:
 
             df = load_train(self.config)
 
+            self._validate_target(df)
+
         else:
 
             df = load_test(self.config)
+
+            if TARGET_COLUMN in df.columns:
+                raise ValueError("Test dataset unexpectedly contains TARGET.")
 
         self._validate_dataframe(
             df,
@@ -547,9 +566,9 @@ class FeaturePipeline:
 
         console.print(f"   Original shape: {df.shape}")
 
-        # -------------------------------------------------
-        # Application Features
-        # -------------------------------------------------
+        # ------------------------------------------------
+        # Application feature engineering
+        # ------------------------------------------------
 
         console.print("\n[cyan]Generating application features...[/cyan]")
 
@@ -569,28 +588,29 @@ class FeaturePipeline:
         )
 
         if len(df) != original_rows:
+
             raise RuntimeError(
                 "Application feature engineering changed "
                 "the number of applicant rows."
             )
 
-        # -------------------------------------------------
-        # Shared Auxiliary Features
-        # -------------------------------------------------
+        # ------------------------------------------------
+        # Build shared auxiliary features
+        # ------------------------------------------------
 
         self._build_shared_features()
 
-        # -------------------------------------------------
-        # Merge
-        # -------------------------------------------------
+        # ------------------------------------------------
+        # Merge auxiliary features
+        # ------------------------------------------------
 
         console.print("\n[cyan]Merging auxiliary features...[/cyan]")
 
         df = self._merge_features(df)
 
-        # -------------------------------------------------
-        # Final Validation
-        # -------------------------------------------------
+        # ------------------------------------------------
+        # Final validation
+        # ------------------------------------------------
 
         console.print("\n[cyan]Validating final feature matrix...[/cyan]")
 
@@ -605,18 +625,22 @@ class FeaturePipeline:
         )
 
         if len(df) != original_rows:
+
             raise RuntimeError(
-                "Final dataset row count differs from original application data."
+                "Final dataset row count differs from " "original application data."
             )
+
+        if split == "train":
+            self._validate_target(df)
 
         self._validate_numeric_features(
             df,
             f"{split} final features",
         )
 
-        # -------------------------------------------------
-        # Memory Optimization
-        # -------------------------------------------------
+        # ------------------------------------------------
+        # Memory optimization
+        # ------------------------------------------------
 
         console.print("\n[cyan]Optimizing memory usage...[/cyan]")
 
@@ -632,9 +656,9 @@ class FeaturePipeline:
             else 0.0
         )
 
-        # -------------------------------------------------
+        # ------------------------------------------------
         # Summary
-        # -------------------------------------------------
+        # ------------------------------------------------
 
         elapsed = time.time() - start_time
 
@@ -666,9 +690,108 @@ class FeaturePipeline:
 
         return df
 
-    # -----------------------------------------------------
-    # Save Parquet Safely
-    # -----------------------------------------------------
+    # ========================================================
+    # TRAIN / TEST SCHEMA ALIGNMENT
+    # ========================================================
+
+    @staticmethod
+    def _align_train_test_schema(
+        df_train: pd.DataFrame,
+        df_test: pd.DataFrame,
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """
+        Ensure train and test have identical feature columns
+        in identical order.
+
+        Also harmonizes categorical levels across both datasets.
+        """
+
+        train_features = [
+            column for column in df_train.columns if column != TARGET_COLUMN
+        ]
+
+        test_features = df_test.columns.tolist()
+
+        train_set = set(train_features)
+
+        test_set = set(test_features)
+
+        train_only = sorted(train_set - test_set)
+
+        test_only = sorted(test_set - train_set)
+
+        if train_only or test_only:
+
+            raise ValueError(
+                "Train/test feature schema mismatch. "
+                f"Train-only: {train_only[:20]}; "
+                f"Test-only: {test_only[:20]}"
+            )
+
+        # Preserve training feature order.
+        df_test = df_test.reindex(columns=train_features)
+
+        # Synchronize categorical levels.
+        categorical_columns = [
+            column
+            for column in train_features
+            if (
+                isinstance(df_train[column].dtype, pd.CategoricalDtype)
+                or isinstance(df_test[column].dtype, pd.CategoricalDtype)
+            )
+        ]
+
+        for column in categorical_columns:
+
+            train_values = df_train[column].astype("object")
+
+            test_values = df_test[column].astype("object")
+
+            categories = pd.Index(
+                pd.concat(
+                    [train_values, test_values],
+                    ignore_index=True,
+                )
+                .dropna()
+                .unique()
+            )
+
+            df_train[column] = pd.Categorical(
+                train_values,
+                categories=categories,
+            )
+
+            df_test[column] = pd.Categorical(
+                test_values,
+                categories=categories,
+            )
+
+        # Ensure categorical and numeric feature types match.
+        for column in train_features:
+
+            train_dtype = df_train[column].dtype
+
+            test_dtype = df_test[column].dtype
+
+            if train_dtype != test_dtype:
+
+                raise TypeError(
+                    f"Train/test dtype mismatch for '{column}': "
+                    f"train={train_dtype}, test={test_dtype}"
+                )
+
+        logger.info("Train/test feature schema successfully aligned.")
+
+        logger.info(
+            "Total model features: %s",
+            len(train_features),
+        )
+
+        return df_train, df_test
+
+    # ========================================================
+    # SAVE PARQUET
+    # ========================================================
 
     @staticmethod
     def _save_parquet(
@@ -678,8 +801,7 @@ class FeaturePipeline:
         """
         Save DataFrame to Parquet using a temporary file.
 
-        Replaces the destination only after the temporary
-        file has been written successfully.
+        Destination is replaced only after successful writing.
         """
 
         path.parent.mkdir(
@@ -699,6 +821,15 @@ class FeaturePipeline:
 
             temporary_path.replace(path)
 
+        except ImportError as exc:
+
+            if temporary_path.exists():
+                temporary_path.unlink()
+
+            raise ImportError(
+                "Parquet support is unavailable. " "Install pyarrow or fastparquet."
+            ) from exc
+
         except Exception:
 
             if temporary_path.exists():
@@ -711,9 +842,9 @@ class FeaturePipeline:
             path,
         )
 
-    # -----------------------------------------------------
-    # Feature Schema Report
-    # -----------------------------------------------------
+    # ========================================================
+    # FEATURE SCHEMA METADATA
+    # ========================================================
 
     def _save_feature_schema(
         self,
@@ -723,8 +854,7 @@ class FeaturePipeline:
         """
         Generate feature schema metadata.
 
-        The TARGET column is excluded from train/test
-        feature comparison.
+        TARGET is excluded from model feature comparison.
         """
 
         train_features = [
@@ -733,29 +863,19 @@ class FeaturePipeline:
 
         test_features = df_test.columns.tolist()
 
-        train_feature_set = set(train_features)
-
-        test_feature_set = set(test_features)
-
-        train_only = sorted(train_feature_set - test_feature_set)
-
-        test_only = sorted(test_feature_set - train_feature_set)
-
-        if train_only or test_only:
-
-            raise ValueError(
-                "Train/test feature schema mismatch. "
-                f"Train-only: {train_only[:20]}; "
-                f"Test-only: {test_only[:20]}"
-            )
-
-        # Preserve train feature order.
         if train_features != test_features:
 
-            logger.warning(
-                "Train and test feature orders differ. "
-                "The schema report will use training feature order."
-            )
+            raise ValueError("Train/test feature columns or ordering do not match.")
+
+        categorical_columns = (
+            df_train[train_features]
+            .select_dtypes(include=["object", "category", "string"])
+            .columns.tolist()
+        )
+
+        numeric_columns = (
+            df_train[train_features].select_dtypes(include=[np.number]).columns.tolist()
+        )
 
         feature_schema = {
             "project": self.config.get(
@@ -767,44 +887,51 @@ class FeaturePipeline:
             ),
             "n_train_rows": int(len(df_train)),
             "n_test_rows": int(len(df_test)),
+            "n_train_columns": int(df_train.shape[1]),
+            "n_test_columns": int(df_test.shape[1]),
             "n_features": int(len(train_features)),
-            "target_column": TARGET_COLUMN,
             "id_column": ID_COLUMN,
+            "target_column": TARGET_COLUMN,
             "feature_columns": train_features,
             "feature_dtypes": {
                 column: str(df_train[column].dtype) for column in train_features
             },
-            "categorical_columns": (
-                df_train[train_features]
-                .select_dtypes(include=["object", "category", "string"])
-                .columns.tolist()
-            ),
-            "numeric_columns": (
-                df_train[train_features]
-                .select_dtypes(include=[np.number])
-                .columns.tolist()
-            ),
+            "categorical_columns": categorical_columns,
+            "numeric_columns": numeric_columns,
             "missing_values": {
                 column: int(df_train[column].isna().sum())
                 for column in train_features
                 if df_train[column].isna().any()
             },
             "train_test_schema_match": True,
+            "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
 
         schema_path = self.reports_dir / "feature_schema.json"
 
-        with open(
-            schema_path,
-            "w",
-            encoding="utf-8",
-        ) as file:
+        temporary_path = schema_path.with_suffix(".tmp")
 
-            json.dump(
-                feature_schema,
-                file,
-                indent=4,
-            )
+        try:
+
+            with temporary_path.open(
+                "w",
+                encoding="utf-8",
+            ) as file:
+
+                json.dump(
+                    feature_schema,
+                    file,
+                    indent=4,
+                )
+
+            temporary_path.replace(schema_path)
+
+        except Exception:
+
+            if temporary_path.exists():
+                temporary_path.unlink()
+
+            raise
 
         logger.info(
             "Feature schema saved to %s",
@@ -813,17 +940,17 @@ class FeaturePipeline:
 
         return feature_schema
 
-    # -----------------------------------------------------
-    # Build All
-    # -----------------------------------------------------
+    # ========================================================
+    # BUILD ALL
+    # ========================================================
 
     def build_all(
         self,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """
-        Build train and test features and save both datasets.
+        Build train and test features.
 
-        Also generates a feature schema report.
+        Align schemas, validate, and then save both datasets.
         """
 
         console.print(
@@ -832,72 +959,87 @@ class FeaturePipeline:
 
         pipeline_start = time.time()
 
-        # -------------------------------------------------
-        # Train
-        # -------------------------------------------------
+        # ------------------------------------------------
+        # Build training features
+        # ------------------------------------------------
 
         df_train = self.build_split("train")
 
+        # ------------------------------------------------
+        # Build test features
+        # ------------------------------------------------
+
+        df_test = self.build_split("test")
+
+        # ------------------------------------------------
+        # Align train/test schemas
+        # ------------------------------------------------
+
+        console.print("\n[cyan]Aligning train/test feature schemas...[/cyan]")
+
+        df_train, df_test = self._align_train_test_schema(
+            df_train,
+            df_test,
+        )
+
+        # ------------------------------------------------
+        # Final validation
+        # ------------------------------------------------
+
+        self._validate_numeric_features(
+            df_train,
+            "Final training features",
+        )
+
+        self._validate_numeric_features(
+            df_test,
+            "Final test features",
+        )
+
+        # ------------------------------------------------
+        # Save datasets only after both builds succeed
+        # ------------------------------------------------
+
         train_path = self.features_dir / "train_features.parquet"
+
+        test_path = self.features_dir / "test_features.parquet"
+
+        console.print("\n[cyan]Saving engineered datasets...[/cyan]")
 
         self._save_parquet(
             df_train,
             train_path,
         )
 
-        train_size_mb = train_path.stat().st_size / (1024**2)
-
-        console.print(f"\n[bold green]TRAIN DATA SAVED[/bold green]")
-
-        console.print(f"Path: {train_path}")
-
-        console.print(f"Size: {train_size_mb:.2f} MB")
-
-        # -------------------------------------------------
-        # Test
-        # -------------------------------------------------
-
-        df_test = self.build_split("test")
-
-        test_path = self.features_dir / "test_features.parquet"
-
         self._save_parquet(
             df_test,
             test_path,
         )
 
+        train_size_mb = train_path.stat().st_size / (1024**2)
+
         test_size_mb = test_path.stat().st_size / (1024**2)
 
-        console.print(f"\n[bold green]TEST DATA SAVED[/bold green]")
+        console.print(f"\n[green]Training data saved: {train_path}[/green]")
 
-        console.print(f"Path: {test_path}")
+        console.print(f"[green]Test data saved: {test_path}[/green]")
 
-        console.print(f"Size: {test_size_mb:.2f} MB")
-
-        # -------------------------------------------------
-        # Feature Schema
-        # -------------------------------------------------
+        # ------------------------------------------------
+        # Generate schema metadata
+        # ------------------------------------------------
 
         schema = self._save_feature_schema(
             df_train,
             df_test,
         )
 
-        # -------------------------------------------------
-        # Final Summary
-        # -------------------------------------------------
+        # ------------------------------------------------
+        # Summary
+        # ------------------------------------------------
 
         total_seconds = time.time() - pipeline_start
 
-        console.print("\n" + "=" * 70)
-
-        console.print(
-            "[bold magenta]FEATURE ENGINEERING PIPELINE COMPLETED[/bold magenta]"
-        )
-
-        console.print("=" * 70)
-
-        summary_table = Table(title="Pipeline Summary")
+        summary_table = Table(title="Feature Engineering Summary")
 
         summary_table.add_column("Metric")
 
@@ -929,33 +1071,41 @@ class FeaturePipeline:
             f"{test_size_mb:.2f} MB",
         )
 
+        console.print("\n" + "=" * 70)
+
+        console.print("[bold magenta]FEATURE ENGINEERING COMPLETED[/bold magenta]")
+
+        console.print("=" * 70)
+
         console.print(summary_table)
 
-        console.print(f"\nTotal features: {schema['n_features']:,}")
+        console.print(f"\nTotal model features: {schema['n_features']:,}")
 
-        console.print(f"Shared feature build time: {self._shared_build_time:.2f}s")
+        console.print(
+            f"Shared feature build time: " f"{self._shared_build_time:.2f} seconds"
+        )
 
-        console.print(f"Total pipeline time: {total_seconds / 60:.2f} minutes")
+        console.print(f"Total execution time: " f"{total_seconds / 60:.2f} minutes")
 
-        console.print(f"Feature schema: {self.reports_dir / 'feature_schema.json'}")
+        console.print(f"Feature schema: " f"{self.reports_dir / 'feature_schema.json'}")
 
         console.print("\n[bold green]ALL FEATURES SUCCESSFULLY GENERATED[/bold green]")
 
         logger.info(
-            "Complete feature engineering pipeline finished in %.2f seconds.",
+            "Feature pipeline completed in %.2f seconds.",
             total_seconds,
         )
 
         return df_train, df_test
 
 
-# ---------------------------------------------------------
-# CLI Entry Point
-# ---------------------------------------------------------
+# ============================================================
+# CLI ENTRY POINT
+# ============================================================
 
 
 def main() -> None:
-    """Run the complete feature engineering pipeline."""
+    """Run complete feature engineering pipeline."""
 
     pipeline = FeaturePipeline()
 
@@ -964,3 +1114,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    

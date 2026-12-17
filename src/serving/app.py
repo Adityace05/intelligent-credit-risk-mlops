@@ -2,16 +2,17 @@
 Credit Risk Prediction API
 ==========================
 
-Production-oriented FastAPI service for credit default prediction.
+FastAPI service for credit default prediction.
 
 Features:
-- Dynamic model loading
-- Metadata-driven feature preparation
-- Native categorical feature support
-- Pydantic request validation
+- Model artifact loading and validation
+- Backward-compatible feature metadata
+- Pydantic V2 request validation
+- Feature preparation using training metadata
+- Positive-class probability extraction
+- Configurable decision threshold
 - Health and readiness endpoints
 - Structured logging
-- Configurable decision threshold
 - Safe exception handling
 
 Run:
@@ -34,13 +35,20 @@ import numpy as np
 import pandas as pd
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 # ============================================================
 # 1. CONFIGURATION
 # ============================================================
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
 MODELS_DIR = PROJECT_ROOT / "models"
 
 METADATA_PATH = Path(
@@ -48,15 +56,22 @@ METADATA_PATH = Path(
         "FEATURE_METADATA_PATH",
         str(MODELS_DIR / "feature_metadata.json"),
     )
-)
+).expanduser()
 
 MODEL_PATH_ENV = os.getenv("MODEL_PATH")
 
-MODEL_THRESHOLD = float(os.getenv("MODEL_THRESHOLD", "0.25"))
-
-API_VERSION = "2.0.0"
+API_VERSION = "2.1.0"
 
 MISSING_CATEGORY_TOKEN = "__MISSING__"
+
+try:
+    MODEL_THRESHOLD = float(os.getenv("MODEL_THRESHOLD", "0.25"))
+except ValueError as exc:
+    raise ValueError("MODEL_THRESHOLD must be a valid number.") from exc
+
+if not 0 <= MODEL_THRESHOLD <= 1:
+    raise ValueError("MODEL_THRESHOLD must be between 0 and 1.")
+
 
 # ============================================================
 # 2. LOGGING
@@ -71,16 +86,19 @@ logger = logging.getLogger("credit-risk-api")
 
 
 # ============================================================
-# 3. GLOBAL STATE
+# 3. APPLICATION STATE
 # ============================================================
 
-model = None
+model: Any = None
+
 model_info: dict[str, Any] | None = None
 
 feature_columns: list[str] = []
+
 categorical_columns: list[str] = []
 
 category_vocabularies: dict[str, list] = {}
+
 feature_defaults: dict[str, Any] = {}
 
 model_ready = False
@@ -93,57 +111,81 @@ model_ready = False
 
 def resolve_model_path(metadata: dict) -> Path:
     """
-    Resolve the model artifact path.
+    Resolve model artifact location.
 
     Priority:
     1. MODEL_PATH environment variable
-    2. best_model_path from best_model_info.json
-    3. Standard model filename
+    2. best_model_info.json
+    3. Metadata-selected model
+    4. Default XGBoost model
     """
 
     if MODEL_PATH_ENV:
-        path = Path(MODEL_PATH_ENV)
+
+        path = Path(MODEL_PATH_ENV).expanduser()
 
         if not path.is_absolute():
             path = PROJECT_ROOT / path
 
-        return path
+        return path.resolve()
 
     best_info_path = MODELS_DIR / "best_model_info.json"
 
-    if best_info_path.exists():
+    if best_info_path.is_file():
 
-        with best_info_path.open("r", encoding="utf-8") as file:
-            best_info = json.load(file)
+        try:
 
-        candidate = best_info.get("best_model_path")
+            with best_info_path.open(
+                "r",
+                encoding="utf-8",
+            ) as file:
 
-        if candidate:
+                best_info = json.load(file)
 
-            path = Path(candidate)
+            candidate = best_info.get("best_model_path")
 
-            if not path.is_absolute():
-                path = PROJECT_ROOT / path
+            if candidate:
 
-            if path.exists():
-                return path
+                path = Path(candidate)
+
+                if not path.is_absolute():
+                    path = PROJECT_ROOT / path
+
+                if path.is_file():
+                    return path.resolve()
+
+        except (json.JSONDecodeError, OSError) as exc:
+
+            logger.warning(
+                "Unable to read best_model_info.json: %s",
+                exc,
+            )
 
     selected_model = str(
-        metadata.get("selected_model") or metadata.get("model_name") or "xgboost"
+        metadata.get(
+            "selected_model",
+            metadata.get(
+                "model_name",
+                "xgboost",
+            ),
+        )
     ).lower()
 
-    filename_map = {
+    model_map = {
         "xgboost": "xgboost_model.pkl",
+        "xgb": "xgboost_model.pkl",
         "lightgbm": "lightgbm_model.pkl",
+        "lgbm": "lightgbm_model.pkl",
         "catboost": "catboost_model.pkl",
+        "cat": "catboost_model.pkl",
     }
 
-    filename = filename_map.get(
+    filename = model_map.get(
         selected_model,
         f"{selected_model}_model.pkl",
     )
 
-    return MODELS_DIR / filename
+    return (MODELS_DIR / filename).resolve()
 
 
 # ============================================================
@@ -152,66 +194,116 @@ def resolve_model_path(metadata: dict) -> Path:
 
 
 def validate_metadata(metadata: dict) -> None:
-    """Validate metadata required for model inference."""
+    """
+    Validate metadata required for model inference.
+
+    Supports both:
+
+    New metadata:
+        feature_columns
+        feature_defaults
+        categorical_columns
+        category_vocabularies
+
+    Legacy metadata:
+        feature_columns
+        feature_defaults
+
+    Legacy metadata is supported because the current
+    repository contains an older metadata format.
+    """
+
+    if not isinstance(metadata, dict):
+
+        raise ValueError("Metadata must be a JSON object.")
 
     required_keys = [
         "feature_columns",
-        "categorical_columns",
-        "category_vocabularies",
         "feature_defaults",
     ]
 
     for key in required_keys:
 
         if key not in metadata:
+
             raise ValueError(f"Missing metadata field: {key}")
 
     columns = metadata["feature_columns"]
-    categorical = metadata["categorical_columns"]
-    vocabularies = metadata["category_vocabularies"]
+
     defaults = metadata["feature_defaults"]
 
+    categorical = metadata.get(
+        "categorical_columns",
+        [],
+    )
+
+    vocabularies = metadata.get(
+        "category_vocabularies",
+        {},
+    )
+
+    # Feature columns
+
     if not isinstance(columns, list) or not columns:
-        raise ValueError("Invalid feature_columns.")
+
+        raise ValueError("feature_columns must be a non-empty list.")
+
+    if not all(isinstance(column, str) and column for column in columns):
+
+        raise ValueError("Feature names must be non-empty strings.")
 
     if len(columns) != len(set(columns)):
+
         raise ValueError("Duplicate feature columns found.")
 
-    if not isinstance(categorical, list):
-        raise ValueError("Invalid categorical_columns.")
-
-    if not isinstance(vocabularies, dict):
-        raise ValueError("Invalid category_vocabularies.")
+    # Defaults
 
     if not isinstance(defaults, dict):
-        raise ValueError("Invalid feature_defaults.")
+
+        raise ValueError("feature_defaults must be a dictionary.")
 
     column_set = set(columns)
 
+    missing_defaults = column_set - set(defaults)
+
+    if missing_defaults:
+
+        raise ValueError("Missing feature defaults: " f"{sorted(missing_defaults)}")
+
+    # Categorical metadata
+
+    if not isinstance(categorical, list):
+
+        raise ValueError("categorical_columns must be a list.")
+
+    if not isinstance(vocabularies, dict):
+
+        raise ValueError("category_vocabularies must be a dictionary.")
+
     if not set(categorical).issubset(column_set):
-        raise ValueError("Categorical columns must be included in feature_columns.")
 
-    if not column_set.issubset(set(defaults)):
-        missing = column_set - set(defaults)
-
-        raise ValueError(f"Missing feature defaults: {sorted(missing)}")
+        raise ValueError("Categorical columns must exist " "inside feature_columns.")
 
     for column in categorical:
 
         if column not in vocabularies:
-            raise ValueError(f"Missing category vocabulary for {column}")
+
+            raise ValueError(f"Missing vocabulary for {column}.")
 
         vocabulary = vocabularies[column]
 
         if not isinstance(vocabulary, list) or not vocabulary:
-            raise ValueError(f"Invalid category vocabulary for {column}")
+
+            raise ValueError(f"Invalid vocabulary for {column}.")
 
         if len(vocabulary) != len(set(vocabulary)):
-            raise ValueError(f"Duplicate categories for {column}")
+
+            raise ValueError(f"Duplicate categories for {column}.")
 
         if defaults[column] not in vocabulary:
+
             raise ValueError(
-                f"Default category for {column} " "is not present in its vocabulary."
+                f"Default value for {column} " "is not present in its vocabulary."
             )
 
     logger.info(
@@ -227,7 +319,11 @@ def validate_metadata(metadata: dict) -> None:
 
 
 def load_model_artifacts() -> None:
-    """Load and validate model and feature metadata."""
+    """
+    Load model and feature metadata.
+
+    Model state is assigned only after successful validation.
+    """
 
     global model
     global model_info
@@ -237,12 +333,17 @@ def load_model_artifacts() -> None:
     global feature_defaults
     global model_ready
 
-    logger.info("Initializing prediction service.")
+    logger.info("Initializing credit risk prediction service.")
 
     if not METADATA_PATH.is_file():
+
         raise FileNotFoundError(f"Metadata file not found: {METADATA_PATH}")
 
-    with METADATA_PATH.open("r", encoding="utf-8") as file:
+    with METADATA_PATH.open(
+        "r",
+        encoding="utf-8",
+    ) as file:
+
         metadata = json.load(file)
 
     validate_metadata(metadata)
@@ -250,16 +351,27 @@ def load_model_artifacts() -> None:
     model_path = resolve_model_path(metadata)
 
     if not model_path.is_file():
+
         raise FileNotFoundError(f"Model artifact not found: {model_path}")
+
+    logger.info(
+        "Loading model artifact: %s",
+        model_path,
+    )
 
     loaded_model = joblib.load(model_path)
 
-    if not hasattr(loaded_model, "predict_proba"):
-        raise ValueError("Loaded model does not support predict_proba().")
+    if not hasattr(
+        loaded_model,
+        "predict_proba",
+    ):
+
+        raise ValueError("Model must support predict_proba().")
 
     columns = metadata["feature_columns"]
 
-    # Validate model feature count when available.
+    # Validate feature count
+
     expected_features = getattr(
         loaded_model,
         "n_features_in_",
@@ -267,46 +379,81 @@ def load_model_artifacts() -> None:
     )
 
     if expected_features is not None and expected_features != len(columns):
+
         raise ValueError(
             f"Model expects {expected_features} features, "
             f"but metadata contains {len(columns)}."
         )
 
-    # Validate positive class.
-    classes = getattr(loaded_model, "classes_", None)
+    # Validate model classes
+
+    classes = getattr(
+        loaded_model,
+        "classes_",
+        None,
+    )
 
     if classes is not None and 1 not in list(classes):
-        raise ValueError(f"Positive class 1 not found. Classes: {classes}")
 
-    # Assign validated state.
-    model = loaded_model
+        raise ValueError(
+            f"Positive class 1 not found. " f"Available classes: {classes}"
+        )
 
-    feature_columns = columns
+    # Prepare validated metadata
 
-    categorical_columns = metadata["categorical_columns"]
+    new_categorical = metadata.get(
+        "categorical_columns",
+        [],
+    )
 
-    category_vocabularies = metadata["category_vocabularies"]
+    new_vocabularies = metadata.get(
+        "category_vocabularies",
+        {},
+    )
 
-    feature_defaults = metadata["feature_defaults"]
+    new_defaults = metadata["feature_defaults"]
 
-    model_info = {
+    new_info = {
         "model_name": metadata.get(
             "model_name",
-            metadata.get("selected_model", "Unknown"),
+            metadata.get(
+                "selected_model",
+                "XGBoost",
+            ),
         ),
         "model_version": metadata.get(
             "model_version",
             "1.0.0",
         ),
-        "roc_auc": metadata.get("oof_roc_auc"),
-        "ks_statistic": metadata.get("oof_ks"),
-        "n_features": len(feature_columns),
+        "roc_auc": metadata.get(
+            "oof_roc_auc",
+            metadata.get("model_roc_auc"),
+        ),
+        "ks_statistic": metadata.get(
+            "oof_ks",
+            metadata.get("model_ks"),
+        ),
+        "n_features": len(columns),
         "model_file": model_path.name,
         "metadata_version": metadata.get(
             "metadata_version",
-            "unknown",
+            "legacy",
         ),
     }
+
+    # Assign state after successful validation
+
+    model = loaded_model
+
+    feature_columns = list(columns)
+
+    categorical_columns = list(new_categorical)
+
+    category_vocabularies = dict(new_vocabularies)
+
+    feature_defaults = dict(new_defaults)
+
+    model_info = new_info
 
     model_ready = True
 
@@ -324,19 +471,26 @@ def load_model_artifacts() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    """
+    Initialize model during application startup.
+    """
 
     try:
+
         load_model_artifacts()
 
         logger.info("API startup successful.")
 
     except Exception:
-        logger.exception("API startup failed during model initialization.")
+
+        logger.exception("API initialization failed.")
+
         raise
 
     yield
 
     global model_ready
+
     model_ready = False
 
     logger.info("API shutdown completed.")
@@ -348,17 +502,14 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Credit Risk Prediction API",
-    description=(
-        "Machine learning API for estimating loan default "
-        "probability using an engineered credit-risk model."
-    ),
+    description=("Machine learning API for estimating " "loan default probability."),
     version=API_VERSION,
     lifespan=lifespan,
 )
 
 
 # ============================================================
-# 9. REQUEST SCHEMA
+# 9. REQUEST VALIDATION
 # ============================================================
 
 
@@ -367,7 +518,7 @@ class ApplicantData(BaseModel):
     Simplified applicant information.
 
     Historical bureau, previous application and repayment
-    features are not collected by this API.
+    features are unavailable through this request schema.
 
     Unavailable features use training-derived defaults.
     """
@@ -383,7 +534,6 @@ class ApplicantData(BaseModel):
         ...,
         ge=18,
         le=100,
-        description="Applicant age in years.",
     )
 
     gender: str = Field(
@@ -396,25 +546,21 @@ class ApplicantData(BaseModel):
     amt_income_total: float = Field(
         ...,
         gt=0,
-        description="Annual income.",
     )
 
     amt_credit: float = Field(
         ...,
         gt=0,
-        description="Requested credit amount.",
     )
 
     amt_annuity: float = Field(
         ...,
         gt=0,
-        description="Annual loan annuity.",
     )
 
     amt_goods_price: float = Field(
         ...,
         gt=0,
-        description="Price of goods.",
     )
 
     # External credit scores
@@ -461,11 +607,15 @@ class ApplicantData(BaseModel):
 
     @field_validator("gender")
     @classmethod
-    def validate_gender(cls, value: str) -> str:
+    def validate_gender(
+        cls,
+        value: str,
+    ) -> str:
 
         value = value.upper()
 
         if value not in {"M", "F"}:
+
             raise ValueError("Gender must be M or F.")
 
         return value
@@ -484,29 +634,35 @@ class ApplicantData(BaseModel):
         "cnt_children",
     )
     @classmethod
-    def validate_finite_values(cls, value: float) -> float:
+    def validate_finite_values(
+        cls,
+        value: float,
+    ) -> float:
 
         if not np.isfinite(value):
+
             raise ValueError("Input must be a finite number.")
 
         return value
 
-    @field_validator(
-        "employed_years",
-    )
-    @classmethod
-    def validate_employment_age(
-        cls,
-        value: float,
-        info,
-    ) -> float:
+    @model_validator(mode="after")
+    def validate_applicant(self):
 
-        age = info.data.get("age_years")
+        if self.employed_years > self.age_years:
 
-        if age is not None and value > age:
             raise ValueError("Employment years cannot exceed applicant age.")
 
-        return value
+        if self.cnt_children > self.cnt_fam_members:
+
+            raise ValueError("Number of children cannot exceed family members.")
+
+        if self.amt_annuity > self.amt_income_total * 12:
+
+            raise ValueError(
+                "Annual loan annuity appears inconsistent " "with annual income."
+            )
+
+        return self
 
 
 # ============================================================
@@ -521,12 +677,15 @@ class PredictionResponse(BaseModel):
     )
 
     probability_default: float
+
     probability_repaid: float
 
     decision: str
+
     risk_band: str
 
     model_version: str
+
     timestamp: str
 
     notice: str
@@ -541,43 +700,58 @@ def safe_divide(
     numerator: float,
     denominator: float,
 ) -> float:
-    """Division with zero-denominator protection."""
+    """
+    Safe division with zero-denominator protection.
+    """
 
-    return float(numerator / denominator) if denominator != 0 else 0.0
+    if denominator == 0:
+        return 0.0
+
+    return float(numerator / denominator)
 
 
 def prepare_features(
     data: ApplicantData,
 ) -> pd.DataFrame:
     """
-    Construct model input using training metadata.
+    Prepare model features using training metadata.
 
-    Feature order and categorical vocabularies are taken
-    directly from feature_metadata.json.
+    Preserves exact feature ordering.
+
+    Important:
+    Features not available through the API retain
+    their training-derived default values.
     """
 
     if not feature_columns:
+
         raise RuntimeError("Feature metadata is not initialized.")
 
-    # Start with training-derived defaults.
+    # Start with defaults
+
     features = pd.DataFrame(
         [feature_defaults],
         columns=feature_columns,
     )
 
     income = data.amt_income_total
+
     credit = data.amt_credit
+
     annuity = data.amt_annuity
+
     goods = data.amt_goods_price
 
     family = data.cnt_fam_members
+
     children = data.cnt_children
 
     age = data.age_years
+
     employed = data.employed_years
 
     # --------------------------------------------------------
-    # Direct feature mapping
+    # Direct features
     # --------------------------------------------------------
 
     direct_features = {
@@ -594,12 +768,31 @@ def prepare_features(
         "EMPLOYED_YEARS": employed,
         "DAYS_BIRTH": -age * 365.25,
         "DAYS_EMPLOYED": -employed * 365.25,
-        "CODE_GENDER": data.gender,
     }
 
+    # CODE_GENDER is numeric in the current metadata.
+    # The Home Credit categorical ordering used by the
+    # original preprocessing is F=0, M=1.
+    # This mapping must remain aligned with training encoding.
+
+    gender_mapping = {
+        "F": 0,
+        "M": 1,
+    }
+
+    if "CODE_GENDER" in feature_columns:
+
+        if "CODE_GENDER" in categorical_columns:
+
+            direct_features["CODE_GENDER"] = data.gender
+
+        else:
+
+            direct_features["CODE_GENDER"] = gender_mapping[data.gender]
+
     # --------------------------------------------------------
-    # Derived financial features
-    # Formulas match application feature engineering.
+    # Financial ratios
+    # Formulas match application_features.py
     # --------------------------------------------------------
 
     derived_features = {
@@ -644,7 +837,6 @@ def prepare_features(
             age + 1,
         ),
         "START_WORK_AGE": age - employed,
-        "AGE_AT_ID_PUBLISH": age,
         "RETIREMENT_AGE_REMAINING": 65 - age,
         "EMPLOYMENT_STABILITY": safe_divide(
             employed,
@@ -653,7 +845,7 @@ def prepare_features(
     }
 
     # --------------------------------------------------------
-    # External source score features
+    # External source features
     # --------------------------------------------------------
 
     scores = np.array(
@@ -677,17 +869,17 @@ def prepare_features(
             "EXT_SOURCE_WEIGHTED": float(
                 scores[0] * 0.2 + scores[1] * 0.4 + scores[2] * 0.4
             ),
-            "EXT_SOURCE_1_SQUARED": data.ext_source_1**2,
-            "EXT_SOURCE_2_SQUARED": data.ext_source_2**2,
-            "EXT_SOURCE_3_SQUARED": data.ext_source_3**2,
-            "EXT_1_2": data.ext_source_1 * data.ext_source_2,
-            "EXT_1_3": data.ext_source_1 * data.ext_source_3,
-            "EXT_2_3": data.ext_source_2 * data.ext_source_3,
+            "EXT_SOURCE_1_SQUARED": (data.ext_source_1**2),
+            "EXT_SOURCE_2_SQUARED": (data.ext_source_2**2),
+            "EXT_SOURCE_3_SQUARED": (data.ext_source_3**2),
+            "EXT_1_2": (data.ext_source_1 * data.ext_source_2),
+            "EXT_1_3": (data.ext_source_1 * data.ext_source_3),
+            "EXT_2_3": (data.ext_source_2 * data.ext_source_3),
         }
     )
 
     # --------------------------------------------------------
-    # Assign supplied and engineered features
+    # Assign features
     # --------------------------------------------------------
 
     all_features = {
@@ -698,6 +890,7 @@ def prepare_features(
     for column, value in all_features.items():
 
         if column in feature_columns:
+
             features.loc[0, column] = value
 
     # --------------------------------------------------------
@@ -711,11 +904,14 @@ def prepare_features(
         value = features.loc[0, column]
 
         if pd.isna(value) or value not in vocabulary:
-            value = (
-                MISSING_CATEGORY_TOKEN
-                if MISSING_CATEGORY_TOKEN in vocabulary
-                else feature_defaults[column]
-            )
+
+            if MISSING_CATEGORY_TOKEN in vocabulary:
+
+                value = MISSING_CATEGORY_TOKEN
+
+            else:
+
+                value = feature_defaults[column]
 
         features[column] = pd.Categorical(
             [value],
@@ -723,7 +919,7 @@ def prepare_features(
         )
 
     # --------------------------------------------------------
-    # Numeric feature validation
+    # Numeric validation
     # --------------------------------------------------------
 
     numeric_columns = [
@@ -743,15 +939,22 @@ def prepare_features(
     )
 
     if features[numeric_columns].isnull().any().any():
+
         raise ValueError("Prepared numeric features contain missing values.")
 
     numeric_values = features[numeric_columns].to_numpy(dtype=np.float64)
 
     if not np.isfinite(numeric_values).all():
-        raise ValueError("Prepared features contain non-finite numeric values.")
 
-    # Preserve exact training feature order.
+        raise ValueError("Prepared features contain non-finite values.")
+
+    # Preserve exact model feature ordering
+
     features = features[feature_columns]
+
+    if features.shape[1] != len(feature_columns):
+
+        raise ValueError("Feature count does not match model metadata.")
 
     return features
 
@@ -764,15 +967,23 @@ def prepare_features(
 def predict_default_probability(
     features: pd.DataFrame,
 ) -> float:
-    """Return positive-class default probability."""
+    """
+    Extract probability corresponding to positive class 1.
+    """
 
     if model is None:
+
         raise RuntimeError("Model is not initialized.")
 
-    # CatBoost requires categorical values as strings.
-    model_name = model_info["model_name"].lower() if model_info else ""
+    if model_info is None:
+
+        raise RuntimeError("Model information is unavailable.")
 
     prediction_features = features.copy()
+
+    model_name = str(model_info["model_name"]).lower()
+
+    # CatBoost categorical handling
 
     if "catboost" in model_name:
 
@@ -787,19 +998,39 @@ def predict_default_probability(
 
     probabilities = model.predict_proba(prediction_features)
 
+    probabilities = np.asarray(
+        probabilities,
+        dtype=np.float64,
+    )
+
+    if probabilities.ndim != 2:
+
+        raise ValueError("Unexpected prediction probability shape.")
+
+    if probabilities.shape[0] != 1:
+
+        raise ValueError("Expected exactly one prediction.")
+
     classes = list(model.classes_)
 
     if 1 not in classes:
-        raise ValueError("Positive class 1 is not available.")
+
+        raise ValueError("Positive class 1 is unavailable.")
 
     positive_index = classes.index(1)
 
-    probability = float(probabilities[0][positive_index])
+    if positive_index >= probabilities.shape[1]:
+
+        raise ValueError("Positive class index is invalid.")
+
+    probability = float(probabilities[0, positive_index])
 
     if not np.isfinite(probability):
-        raise ValueError("Model returned an invalid probability.")
+
+        raise ValueError("Model returned a non-finite probability.")
 
     if not 0 <= probability <= 1:
+
         raise ValueError("Probability is outside the valid range.")
 
     return probability
@@ -810,7 +1041,12 @@ def predict_default_probability(
 # ============================================================
 
 
-def classify_risk(probability: float) -> str:
+def classify_risk(
+    probability: float,
+) -> str:
+    """
+    Convert default probability into a risk band.
+    """
 
     if probability < 0.10:
         return "LOW"
@@ -867,6 +1103,7 @@ def health():
 def readiness():
 
     if not model_ready:
+
         raise HTTPException(
             status_code=503,
             detail="Model is not ready.",
@@ -889,6 +1126,7 @@ def readiness():
 def get_model_info():
 
     if not model_ready or model_info is None:
+
         raise HTTPException(
             status_code=503,
             detail="Model information is unavailable.",
@@ -910,9 +1148,12 @@ def get_model_info():
     "/predict",
     response_model=PredictionResponse,
 )
-def predict(data: ApplicantData):
+def predict(
+    data: ApplicantData,
+):
 
     if not model_ready:
+
         raise HTTPException(
             status_code=503,
             detail="Prediction service is not ready.",
@@ -920,15 +1161,27 @@ def predict(data: ApplicantData):
 
     try:
 
+        # Step 1: Feature preparation
+
         features = prepare_features(data)
+
+        # Step 2: Model prediction
 
         probability_default = predict_default_probability(features)
 
+        # Step 3: Complementary probability
+
         probability_repaid = 1.0 - probability_default
+
+        # Step 4: Risk classification
 
         risk_band = classify_risk(probability_default)
 
+        # Step 5: Decision
+
         decision = "APPROVE" if probability_default < MODEL_THRESHOLD else "REJECT"
+
+        # Step 6: Timestamp
 
         timestamp = datetime.now(timezone.utc).isoformat()
 
@@ -949,28 +1202,29 @@ def predict(data: ApplicantData):
             ),
             decision=decision,
             risk_band=risk_band,
-            model_version=model_info["model_version"],
+            model_version=str(model_info["model_version"]),
             timestamp=timestamp,
             notice=(
-                "This prediction uses a simplified applicant profile. "
-                "Historical bureau, previous-loan and repayment features "
-                "are populated using training-derived defaults. "
-                "This output should not be used as the sole basis "
-                "for a real lending decision."
+                "This prediction uses a simplified applicant "
+                "profile. Historical bureau, previous-loan and "
+                "repayment features use training-derived defaults. "
+                "The prediction should not be used as the sole "
+                "basis for a real lending decision."
             ),
         )
 
     except HTTPException:
+
         raise
 
-    except Exception as exc:
+    except Exception:
 
         logger.exception("Prediction failed.")
 
         raise HTTPException(
             status_code=500,
-            detail="Prediction failed due to an internal error.",
-        ) from exc
+            detail=("Prediction failed due to " "an internal server error."),
+        )
 
 
 # ============================================================

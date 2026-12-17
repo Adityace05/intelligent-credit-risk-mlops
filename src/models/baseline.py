@@ -1,44 +1,378 @@
-"""Baseline LightGBM model with 5-fold CV"""
-import pandas as pd
-import numpy as np
-import lightgbm as lgb
+"""
+Baseline LightGBM model for Credit Risk Prediction.
+
+Features:
+    - Stratified K-Fold cross-validation
+    - Categorical feature support
+    - Early stopping
+    - Out-of-fold predictions
+    - Model evaluation
+    - Model persistence
+    - Metrics and reports
+"""
+
+from __future__ import annotations
+
+import json
+import logging
 import time
+
 from pathlib import Path
+from typing import Any
+
+import joblib
+import lightgbm as lgb
+import numpy as np
+import pandas as pd
+
 from sklearn.model_selection import StratifiedKFold
-from src.models.utils import evaluate_model, print_metrics
+
+from src.models.utils import (
+    evaluate_model,
+    print_metrics,
+)
+
+# =========================================================
+# LOGGING
+# =========================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
+
+logger = logging.getLogger(__name__)
 
 
-def load_features(path: str = "data/features/train_features.parquet"):
-    """Load engineered features"""
-    print(f"📂 Loading {path}...")
+# =========================================================
+# PROJECT CONFIGURATION
+# =========================================================
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+FEATURES_PATH = PROJECT_ROOT / "data" / "features" / "train_features.parquet"
+
+MODELS_DIR = PROJECT_ROOT / "models"
+
+REPORTS_DIR = PROJECT_ROOT / "reports"
+
+OOF_DIR = REPORTS_DIR / "oof"
+
+TARGET_COLUMN = "TARGET"
+
+ID_COLUMN = "SK_ID_CURR"
+
+DEFAULT_SEED = 42
+
+DEFAULT_N_FOLDS = 5
+
+MISSING_CATEGORY = "__MISSING__"
+
+
+# =========================================================
+# DIRECTORY MANAGEMENT
+# =========================================================
+
+
+def ensure_directories() -> None:
+    """Create required output directories."""
+
+    for directory in [
+        MODELS_DIR,
+        REPORTS_DIR,
+        OOF_DIR,
+    ]:
+
+        directory.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+
+# =========================================================
+# JSON UTILITIES
+# =========================================================
+
+
+def make_json_serializable(
+    value: Any,
+) -> Any:
+    """Convert NumPy values into JSON-compatible objects."""
+
+    if isinstance(value, dict):
+
+        return {str(key): make_json_serializable(item) for key, item in value.items()}
+
+    if isinstance(value, (list, tuple)):
+
+        return [make_json_serializable(item) for item in value]
+
+    if isinstance(value, np.ndarray):
+
+        return value.tolist()
+
+    if isinstance(value, np.integer):
+
+        return int(value)
+
+    if isinstance(value, np.floating):
+
+        if not np.isfinite(value):
+            return None
+
+        return float(value)
+
+    if isinstance(value, np.bool_):
+
+        return bool(value)
+
+    if isinstance(value, float):
+
+        if not np.isfinite(value):
+            return None
+
+        return value
+
+    if isinstance(value, Path):
+
+        return str(value)
+
+    return value
+
+
+def save_json(
+    data: dict,
+    path: Path,
+) -> None:
+    """Save JSON atomically."""
+
+    path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+
+    with temporary_path.open(
+        "w",
+        encoding="utf-8",
+    ) as file:
+
+        json.dump(
+            make_json_serializable(data),
+            file,
+            indent=4,
+            allow_nan=False,
+        )
+
+    temporary_path.replace(path)
+
+
+# =========================================================
+# DATA LOADING
+# =========================================================
+
+
+def load_features(
+    path: str | Path = FEATURES_PATH,
+) -> pd.DataFrame:
+    """Load engineered training features."""
+
+    path = Path(path)
+
+    if not path.is_absolute():
+
+        path = PROJECT_ROOT / path
+
+    if not path.exists():
+
+        raise FileNotFoundError(f"Feature file not found: {path}")
+
+    logger.info(
+        "Loading features from %s",
+        path,
+    )
+
     df = pd.read_parquet(path)
-    print(f"   Shape: {df.shape}")
+
+    if df.empty:
+
+        raise ValueError("Feature dataset is empty.")
+
+    logger.info(
+        "Loaded dataset with shape %s",
+        df.shape,
+    )
+
     return df
 
 
-def prepare_data(df: pd.DataFrame, target_col: str = "TARGET"):
-    """Split into X, y; drop ID"""
-    drop_cols = [target_col, "SK_ID_CURR"]
-    y = df[target_col].values
-    X = df.drop(columns=drop_cols)
-    print(f"   X shape: {X.shape}")
-    print(f"   y shape: {y.shape}  (positive rate: {y.mean():.2%})")
+# =========================================================
+# DATA VALIDATION
+# =========================================================
+
+
+def validate_dataset(
+    df: pd.DataFrame,
+    target_col: str = TARGET_COLUMN,
+) -> None:
+    """Validate the dataset before model training."""
+
+    if not isinstance(df, pd.DataFrame):
+
+        raise TypeError("Expected a pandas DataFrame.")
+
+    if df.empty:
+
+        raise ValueError("Dataset cannot be empty.")
+
+    if df.columns.duplicated().any():
+
+        duplicates = df.columns[df.columns.duplicated()].tolist()
+
+        raise ValueError(f"Duplicate columns detected: {duplicates}")
+
+    if target_col not in df.columns:
+
+        raise ValueError(f"Target column '{target_col}' is missing.")
+
+    if df[target_col].isna().any():
+
+        raise ValueError("Target column contains missing values.")
+
+    unique_targets = set(df[target_col].unique())
+
+    if unique_targets != {0, 1}:
+
+        raise ValueError(f"Target must contain both 0 and 1. Found: {unique_targets}")
+
+    if ID_COLUMN in df.columns:
+
+        if df[ID_COLUMN].isna().any():
+
+            raise ValueError(f"{ID_COLUMN} contains missing values.")
+
+        if df[ID_COLUMN].duplicated().any():
+
+            raise ValueError(f"Duplicate applicant IDs found in {ID_COLUMN}.")
+
+    logger.info(
+        "Dataset validation successful. Positive rate: %.4f",
+        df[target_col].mean(),
+    )
+
+
+# =========================================================
+# DATA PREPARATION
+# =========================================================
+
+
+def prepare_data(
+    df: pd.DataFrame,
+    target_col: str = TARGET_COLUMN,
+) -> tuple[pd.DataFrame, np.ndarray]:
+    """Separate features and target."""
+
+    validate_dataset(
+        df,
+        target_col,
+    )
+
+    drop_columns = [target_col]
+
+    if ID_COLUMN in df.columns:
+
+        drop_columns.append(ID_COLUMN)
+
+    X = df.drop(columns=drop_columns).copy()
+
+    y = df[target_col].to_numpy(dtype=np.int32)
+
+    if X.empty:
+
+        raise ValueError("No features available for training.")
+
+    if X.isna().all().any():
+
+        columns = X.columns[X.isna().all()].tolist()
+
+        raise ValueError(f"Entirely missing features detected: {columns}")
+
+    numeric_columns = X.select_dtypes(include=[np.number]).columns
+
+    if len(numeric_columns):
+
+        numeric_values = X[numeric_columns].to_numpy(
+            dtype=np.float64,
+            na_value=np.nan,
+        )
+
+        if np.isinf(numeric_values).any():
+
+            raise ValueError("Feature matrix contains infinite values.")
+
+    logger.info(
+        "Feature matrix shape: %s",
+        X.shape,
+    )
+
+    logger.info(
+        "Target shape: %s",
+        y.shape,
+    )
+
+    logger.info(
+        "Positive class rate: %.2f%%",
+        y.mean() * 100,
+    )
+
     return X, y
 
 
-def train_baseline_cv(X: pd.DataFrame, y: np.ndarray,
-                       n_folds: int = 5, seed: int = 42):
-    """Train LightGBM with 5-fold stratified CV"""
-    print(f"\n🎯 Training LightGBM with {n_folds}-fold CV...")
-    
-    skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed)
-    
-    oof_preds = np.zeros(len(X))
-    fold_metrics = []
-    models = []
-    
-    # LightGBM params
-    params = {
+# =========================================================
+# CATEGORICAL FEATURE PREPARATION
+# =========================================================
+
+
+def prepare_categorical_features(
+    X: pd.DataFrame,
+) -> pd.DataFrame:
+    """
+    Convert object and string features to pandas categories.
+
+    Missing categorical values receive a consistent token.
+    """
+
+    X = X.copy()
+
+    categorical_columns = X.select_dtypes(
+        include=[
+            "object",
+            "category",
+            "string",
+        ]
+    ).columns.tolist()
+
+    for column in categorical_columns:
+
+        values = X[column].astype("string").fillna(MISSING_CATEGORY).astype(str)
+
+        X[column] = values.astype("category")
+
+    return X
+
+
+# =========================================================
+# BASELINE MODEL CONFIGURATION
+# =========================================================
+
+
+def get_baseline_params(
+    seed: int = DEFAULT_SEED,
+) -> dict[str, Any]:
+    """Return baseline LightGBM hyperparameters."""
+
+    return {
         "objective": "binary",
         "metric": "auc",
         "boosting_type": "gbdt",
@@ -54,98 +388,422 @@ def train_baseline_cv(X: pd.DataFrame, y: np.ndarray,
         "n_estimators": 1000,
         "random_state": seed,
         "n_jobs": -1,
-        "verbose": -1,
-        "is_unbalance": True,   # Handle class imbalance
+        "verbosity": -1,
+        "is_unbalance": True,
     }
-    
-    t0 = time.time()
-    
-    for fold, (train_idx, val_idx) in enumerate(skf.split(X, y), 1):
-        print(f"\n--- Fold {fold}/{n_folds} ---")
-        
-        X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
-        y_train, y_val = y[train_idx], y[val_idx]
-        
+
+
+# =========================================================
+# BASELINE CROSS-VALIDATION
+# =========================================================
+
+
+def train_baseline_cv(
+    X: pd.DataFrame,
+    y: np.ndarray,
+    n_folds: int = DEFAULT_N_FOLDS,
+    seed: int = DEFAULT_SEED,
+) -> tuple[list, np.ndarray, dict]:
+    """
+    Train baseline LightGBM using stratified cross-validation.
+
+    Returns:
+        models:
+            List of trained fold models.
+
+        oof_predictions:
+            Out-of-fold probabilities.
+
+        oof_metrics:
+            Overall OOF evaluation metrics.
+    """
+
+    y = np.asarray(y)
+
+    if not isinstance(X, pd.DataFrame):
+
+        raise TypeError("X must be a pandas DataFrame.")
+
+    if X.empty:
+
+        raise ValueError("Feature matrix cannot be empty.")
+
+    if len(X) != len(y):
+
+        raise ValueError("Feature and target lengths do not match.")
+
+    if not np.isin(y, [0, 1]).all():
+
+        raise ValueError("Target must contain only 0 and 1.")
+
+    y = y.astype(np.int32)
+
+    if n_folds < 2:
+
+        raise ValueError("n_folds must be at least 2.")
+
+    class_counts = np.bincount(
+        y,
+        minlength=2,
+    )
+
+    if class_counts.min() < n_folds:
+
+        raise ValueError(
+            "Each target class must contain at least " f"{n_folds} samples."
+        )
+
+    X = prepare_categorical_features(X)
+
+    print("\n" + "=" * 65)
+    print("BASELINE LIGHTGBM - CROSS VALIDATION")
+    print("=" * 65)
+
+    print(f"Folds: {n_folds}")
+
+    print(f"Samples: {len(X):,}")
+
+    print(f"Features: {X.shape[1]:,}")
+
+    # -----------------------------------------------------
+    # Cross-validation configuration
+    # -----------------------------------------------------
+
+    skf = StratifiedKFold(
+        n_splits=n_folds,
+        shuffle=True,
+        random_state=seed,
+    )
+
+    oof_predictions = np.full(
+        len(X),
+        np.nan,
+        dtype=np.float64,
+    )
+
+    fold_metrics = []
+
+    models = []
+
+    params = get_baseline_params(seed)
+
+    start_time = time.time()
+
+    # -----------------------------------------------------
+    # Train folds
+    # -----------------------------------------------------
+
+    for fold, (train_idx, val_idx) in enumerate(
+        skf.split(X, y),
+        start=1,
+    ):
+
+        print(f"\nFold {fold}/{n_folds}")
+
+        X_train = X.iloc[train_idx]
+
+        X_val = X.iloc[val_idx]
+
+        y_train = y[train_idx]
+
+        y_val = y[val_idx]
+
         model = lgb.LGBMClassifier(**params)
+
         model.fit(
-            X_train, y_train,
+            X_train,
+            y_train,
             eval_set=[(X_val, y_val)],
             eval_metric="auc",
             callbacks=[
-                lgb.early_stopping(stopping_rounds=50, verbose=False),
+                lgb.early_stopping(
+                    stopping_rounds=50,
+                    verbose=False,
+                ),
                 lgb.log_evaluation(period=100),
             ],
         )
-        
-        # Predictions
-        val_pred = model.predict_proba(X_val)[:, 1]
-        oof_preds[val_idx] = val_pred
-        
-        # Metrics
-        metrics = evaluate_model(y_val, val_pred)
+
+        probabilities = model.predict_proba(X_val)[:, 1]
+
+        oof_predictions[val_idx] = probabilities
+
+        metrics = evaluate_model(
+            y_val,
+            probabilities,
+        )
+
+        if metrics["roc_auc"] is None:
+
+            raise RuntimeError(f"ROC-AUC unavailable for fold {fold}.")
+
         fold_metrics.append(metrics)
-        
-        print(f"   Fold {fold} AUC: {metrics['roc_auc']:.4f}  |  "
-              f"KS: {metrics['ks_statistic']:.4f}  |  "
-              f"Best iter: {model.best_iteration_}")
-        
+
         models.append(model)
-    
-    elapsed = time.time() - t0
-    
-    # Overall OOF metrics
-    print(f"\n{'='*60}")
-    print(f"📊 Overall OOF Performance (Time: {elapsed/60:.1f} min)")
-    print(f"{'='*60}")
-    
-    oof_metrics = evaluate_model(y, oof_preds)
-    print_metrics(oof_metrics)
-    
-    # CV summary
-    aucs = [m["roc_auc"] for m in fold_metrics]
-    print(f"\n📈 Per-fold AUC: mean={np.mean(aucs):.4f}, std={np.std(aucs):.4f}")
-    
-    return models, oof_preds, oof_metrics
+
+        print(f"ROC-AUC: {metrics['roc_auc']:.6f}")
+
+        print(f"KS: {metrics['ks']:.6f}")
+
+        print(f"Best iteration: {model.best_iteration_}")
+
+    # -----------------------------------------------------
+    # Validate OOF predictions
+    # -----------------------------------------------------
+
+    if not np.all(np.isfinite(oof_predictions)):
+
+        raise RuntimeError("OOF predictions contain invalid values.")
+
+    elapsed_seconds = time.time() - start_time
+
+    # -----------------------------------------------------
+    # Overall OOF evaluation
+    # -----------------------------------------------------
+
+    oof_metrics = evaluate_model(
+        y,
+        oof_predictions,
+    )
+
+    print_metrics(
+        oof_metrics,
+        model_name="Baseline LightGBM - OOF",
+    )
+
+    # -----------------------------------------------------
+    # Fold summary
+    # -----------------------------------------------------
+
+    fold_aucs = [metrics["roc_auc"] for metrics in fold_metrics]
+
+    mean_auc = float(np.mean(fold_aucs))
+
+    std_auc = float(np.std(fold_aucs))
+
+    print("\n" + "=" * 65)
+    print("CROSS-VALIDATION SUMMARY")
+    print("=" * 65)
+
+    print(f"Mean fold ROC-AUC: {mean_auc:.6f}")
+
+    print(f"ROC-AUC standard deviation: {std_auc:.6f}")
+
+    print(f"OOF ROC-AUC: {oof_metrics['roc_auc']:.6f}")
+
+    print(f"Training time: {elapsed_seconds / 60:.2f} minutes")
+
+    return (
+        models,
+        oof_predictions,
+        oof_metrics,
+    )
 
 
-def main():
-    print("\n" + "="*60)
-    print("🚀 BASELINE LIGHTGBM — CREDIT RISK")
-    print("="*60)
-    
-    # Load
-    df = load_features()
-    
-    # Quick test with 50K rows (for speed, remove for full run)
-    # df = df.sample(50000, random_state=42)
-    # print(f"   Subsampled for testing: {df.shape}")
-    
-    # Prepare
-    X, y = prepare_data(df)
-    
-    # Train
-    models, oof_preds, metrics = train_baseline_cv(X, y)
-    
-    # Save OOF
-    Path("reports").mkdir(exist_ok=True)
-    oof_df = pd.DataFrame({
-        "SK_ID_CURR": df["SK_ID_CURR"].values,
-        "y_true": y,
-        "y_pred": oof_preds,
-    })
-    oof_df.to_parquet("reports/oof_predictions.parquet", index=False)
-    print(f"\n💾 OOF predictions saved: reports/oof_predictions.parquet")
-    
+# =========================================================
+# SAVE MODEL ARTIFACTS
+# =========================================================
+
+
+def save_baseline_artifacts(
+    models: list,
+    oof_predictions: np.ndarray,
+    metrics: dict,
+    y: np.ndarray,
+    applicant_ids: np.ndarray | None = None,
+) -> dict[str, str]:
+    """Save baseline model, OOF predictions and metrics."""
+
+    ensure_directories()
+
+    if not models:
+
+        raise ValueError("No trained models were provided.")
+
+    if len(oof_predictions) != len(y):
+
+        raise ValueError("OOF predictions and target lengths do not match.")
+
+    # -----------------------------------------------------
+    # Select best fold model
+    # -----------------------------------------------------
+
+    best_model_index = int(
+        np.argmax(
+            [
+                (
+                    model.best_score_["valid_0"]["auc"]
+                    if hasattr(model, "best_score_")
+                    and "valid_0" in model.best_score_
+                    and "auc" in model.best_score_["valid_0"]
+                    else 0.0
+                )
+                for model in models
+            ]
+        )
+    )
+
+    best_model = models[best_model_index]
+
+    # -----------------------------------------------------
+    # Save model
+    # -----------------------------------------------------
+
+    model_path = MODELS_DIR / "lightgbm_baseline_model.pkl"
+
+    temporary_model_path = model_path.with_suffix(".tmp")
+
+    joblib.dump(
+        best_model,
+        temporary_model_path,
+        compress=3,
+    )
+
+    temporary_model_path.replace(model_path)
+
+    # -----------------------------------------------------
+    # Save OOF predictions
+    # -----------------------------------------------------
+
+    oof_data = pd.DataFrame(
+        {
+            "y_true": y,
+            "y_pred": oof_predictions,
+        }
+    )
+
+    if applicant_ids is not None:
+
+        applicant_ids = np.asarray(applicant_ids)
+
+        if len(applicant_ids) != len(y):
+
+            raise ValueError("Applicant ID count does not match target length.")
+
+        oof_data.insert(
+            0,
+            ID_COLUMN,
+            applicant_ids,
+        )
+
+    oof_path = OOF_DIR / "baseline_oof_predictions.parquet"
+
+    temporary_oof_path = oof_path.with_suffix(".tmp.parquet")
+
+    oof_data.to_parquet(
+        temporary_oof_path,
+        index=False,
+    )
+
+    temporary_oof_path.replace(oof_path)
+
+    # -----------------------------------------------------
     # Save metrics
-    import json
-    with open("reports/baseline_metrics.json", "w") as f:
-        json.dump(metrics, f, indent=2)
-    print(f"💾 Metrics saved: reports/baseline_metrics.json")
-    
-    print(f"\n🎉 Baseline complete! ROC-AUC = {metrics['roc_auc']:.4f}")
-    
+    # -----------------------------------------------------
+
+    metrics_path = REPORTS_DIR / "baseline_metrics.json"
+
+    save_json(
+        metrics,
+        metrics_path,
+    )
+
+    logger.info(
+        "Saved baseline model: %s",
+        model_path,
+    )
+
+    logger.info(
+        "Saved OOF predictions: %s",
+        oof_path,
+    )
+
+    logger.info(
+        "Saved metrics: %s",
+        metrics_path,
+    )
+
+    return {
+        "model_path": str(model_path),
+        "oof_path": str(oof_path),
+        "metrics_path": str(metrics_path),
+    }
+
+
+# =========================================================
+# MAIN
+# =========================================================
+
+
+def main() -> tuple[list, dict]:
+    """Execute the baseline LightGBM pipeline."""
+
+    print("\n" + "=" * 65)
+    print("BASELINE LIGHTGBM - CREDIT RISK")
+    print("=" * 65)
+
+    ensure_directories()
+
+    # -----------------------------------------------------
+    # Load data
+    # -----------------------------------------------------
+
+    df = load_features()
+
+    applicant_ids = None
+
+    if ID_COLUMN in df.columns:
+
+        applicant_ids = df[ID_COLUMN].to_numpy()
+
+    # -----------------------------------------------------
+    # Prepare data
+    # -----------------------------------------------------
+
+    X, y = prepare_data(df)
+
+    # -----------------------------------------------------
+    # Train baseline model
+    # -----------------------------------------------------
+
+    models, oof_predictions, metrics = train_baseline_cv(
+        X,
+        y,
+        n_folds=DEFAULT_N_FOLDS,
+        seed=DEFAULT_SEED,
+    )
+
+    # -----------------------------------------------------
+    # Save artifacts
+    # -----------------------------------------------------
+
+    artifact_paths = save_baseline_artifacts(
+        models=models,
+        oof_predictions=oof_predictions,
+        metrics=metrics,
+        y=y,
+        applicant_ids=applicant_ids,
+    )
+
+    # -----------------------------------------------------
+    # Final summary
+    # -----------------------------------------------------
+
+    print("\n" + "=" * 65)
+    print("BASELINE TRAINING COMPLETED")
+    print("=" * 65)
+
+    print(f"ROC-AUC: {metrics['roc_auc']:.6f}")
+
+    print(f"KS: {metrics['ks']:.6f}")
+
+    print(f"Model: {artifact_paths['model_path']}")
+
+    print(f"Metrics: {artifact_paths['metrics_path']}")
+
     return models, metrics
 
 
 if __name__ == "__main__":
+
     main()

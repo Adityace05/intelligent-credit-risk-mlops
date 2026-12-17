@@ -2,17 +2,17 @@
 Data validation module for the Home Credit Default Risk dataset.
 
 Validates:
-    - Dataset structure
-    - Target distribution
+    - Dataset structure and dimensions
+    - Column names and duplicates
+    - Target values and class distribution
     - Missing values
     - Data types
     - Duplicate records
-    - Applicant IDs
+    - Applicant ID integrity
     - Infinite numeric values
-    - Duplicate column names
+    - Constant and entirely missing columns
 
-Produces a structured validation report and supports
-programmatic validation through run_all().
+Produces a structured validation report through run_all().
 """
 
 from __future__ import annotations
@@ -28,23 +28,18 @@ from rich.table import Table
 
 from src.data.load import load_train, load_config
 
-# ---------------------------------------------------------
-# Logging
-# ---------------------------------------------------------
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-)
+# =========================================================
+# LOGGING AND DISPLAY
+# =========================================================
 
 logger = logging.getLogger(__name__)
 
 console = Console()
 
 
-# ---------------------------------------------------------
-# Data Validator
-# ---------------------------------------------------------
+# =========================================================
+# DATA VALIDATOR
+# =========================================================
 
 
 class DataValidator:
@@ -67,8 +62,8 @@ class DataValidator:
 
     missing_error_threshold:
         Missing percentage above which an error is generated.
-        Defaults to None because high missingness is common in
-        the Home Credit dataset.
+        Defaults to None because high missingness is common
+        in the Home Credit dataset.
     """
 
     def __init__(
@@ -86,7 +81,6 @@ class DataValidator:
         self.df = df
 
         self.target_col = target_col
-
         self.id_col = id_col
 
         self.missing_warning_threshold = float(missing_warning_threshold)
@@ -106,27 +100,50 @@ class DataValidator:
         ):
             raise ValueError("missing_error_threshold must be between 0 and 1.")
 
-        self.errors: list[str] = []
+        if (
+            self.missing_error_threshold is not None
+            and self.missing_error_threshold < self.missing_warning_threshold
+        ):
+            raise ValueError(
+                "missing_error_threshold must be greater than "
+                "or equal to missing_warning_threshold."
+            )
 
+        self.errors: list[str] = []
         self.warnings: list[str] = []
 
-    # -----------------------------------------------------
-    # Helpers
-    # -----------------------------------------------------
+    # =====================================================
+    # HELPERS
+    # =====================================================
 
     def _add_error(self, message: str) -> None:
-        self.errors.append(message)
+        """Register a validation error."""
+
+        if message not in self.errors:
+            self.errors.append(message)
 
         logger.error(message)
 
     def _add_warning(self, message: str) -> None:
-        self.warnings.append(message)
+        """Register a validation warning."""
+
+        if message not in self.warnings:
+            self.warnings.append(message)
 
         logger.warning(message)
 
-    # -----------------------------------------------------
-    # Shape Validation
-    # -----------------------------------------------------
+    @staticmethod
+    def _to_python(value: Any) -> Any:
+        """Convert NumPy scalar values into native Python values."""
+
+        if isinstance(value, np.generic):
+            return value.item()
+
+        return value
+
+    # =====================================================
+    # SHAPE VALIDATION
+    # =====================================================
 
     def check_shape(self) -> dict[str, Any]:
         """Return dataset dimensions and memory usage."""
@@ -149,23 +166,26 @@ class DataValidator:
         if columns == 0:
             self._add_error("Dataset contains no columns.")
 
+        if rows == 0:
+            self._add_error("Dataset contains no observations.")
+
         return result
 
-    # -----------------------------------------------------
-    # Column Validation
-    # -----------------------------------------------------
+    # =====================================================
+    # COLUMN VALIDATION
+    # =====================================================
 
     def check_columns(self) -> dict[str, Any]:
         """Validate column names and duplicates."""
 
         duplicate_columns = self.df.columns[self.df.columns.duplicated()].tolist()
 
-        if duplicate_columns:
-            self._add_error(f"Duplicate column names found: {duplicate_columns}")
-
         empty_column_names = [
             str(column) for column in self.df.columns if not str(column).strip()
         ]
+
+        if duplicate_columns:
+            self._add_error(f"Duplicate column names found: {duplicate_columns}")
 
         if empty_column_names:
             self._add_error("Dataset contains empty column names.")
@@ -174,15 +194,15 @@ class DataValidator:
             "total_columns": int(len(self.df.columns)),
             "duplicate_columns": duplicate_columns,
             "empty_column_names": empty_column_names,
-            "column_names": self.df.columns.astype(str).tolist(),
+            "column_names": [str(column) for column in self.df.columns],
         }
 
-    # -----------------------------------------------------
-    # Target Validation
-    # -----------------------------------------------------
+    # =====================================================
+    # TARGET VALIDATION
+    # =====================================================
 
     def check_target(self) -> dict[str, Any]:
-        """Validate target column and class distribution."""
+        """Validate target values and class distribution."""
 
         if self.target_col not in self.df.columns:
 
@@ -191,6 +211,14 @@ class DataValidator:
             return {}
 
         if self.df.empty:
+            return {}
+
+        # Duplicate column names can make this selection
+        # return a DataFrame instead of a Series.
+        if list(self.df.columns).count(self.target_col) > 1:
+
+            self._add_error(f"Target column '{self.target_col}' is duplicated.")
+
             return {}
 
         target = self.df[self.target_col]
@@ -202,13 +230,15 @@ class DataValidator:
 
         valid_target = target.dropna()
 
+        unique_values = valid_target.unique()
+
         invalid_values = [
-            value for value in valid_target.unique() if value not in (0, 1)
+            self._to_python(value) for value in unique_values if value not in (0, 1)
         ]
 
         if invalid_values:
             self._add_error(
-                f"Target contains values other than 0 and 1: " f"{invalid_values[:10]}"
+                "Target contains values other than 0 and 1: " f"{invalid_values[:10]}"
             )
 
         n_defaults = int((target == 1).sum())
@@ -219,15 +249,20 @@ class DataValidator:
 
         default_rate = n_defaults / valid_count if valid_count > 0 else None
 
+        repaid_rate = n_repaid / valid_count if valid_count > 0 else None
+
         imbalance_ratio = n_repaid / n_defaults if n_defaults > 0 else None
 
         if valid_count == 0:
+
             self._add_error("Target contains no valid binary observations.")
 
         elif n_defaults == 0 or n_repaid == 0:
+
             self._add_warning("Target contains only one class.")
 
         elif default_rate is not None and default_rate > 0.5:
+
             self._add_warning(f"High default rate detected: {default_rate:.2%}")
 
         return {
@@ -237,19 +272,16 @@ class DataValidator:
             "n_null": null_count,
             "valid_samples": valid_count,
             "default_rate": (float(default_rate) if default_rate is not None else None),
-            "repaid_rate": (float(n_repaid / valid_count) if valid_count > 0 else None),
+            "repaid_rate": (float(repaid_rate) if repaid_rate is not None else None),
             "imbalance_ratio": (
                 float(imbalance_ratio) if imbalance_ratio is not None else None
             ),
-            "unique_values": [
-                value.item() if isinstance(value, np.generic) else value
-                for value in target.dropna().unique()
-            ],
+            "unique_values": [self._to_python(value) for value in unique_values],
         }
 
-    # -----------------------------------------------------
-    # Missing Values
-    # -----------------------------------------------------
+    # =====================================================
+    # MISSING VALUE VALIDATION
+    # =====================================================
 
     def check_missing(
         self,
@@ -272,7 +304,7 @@ class DataValidator:
 
         if threshold_error is not None and threshold_error < threshold_warn:
             raise ValueError(
-                "threshold_error must be greater than or equal to threshold_warn."
+                "threshold_error must be greater than " "or equal to threshold_warn."
             )
 
         if self.df.empty:
@@ -285,6 +317,7 @@ class DataValidator:
                 "total_missing_values": 0,
                 "missing_percentage": 0.0,
                 "top_missing": {},
+                "columns_all_missing": [],
             }
 
         missing_counts = self.df.isna().sum()
@@ -295,11 +328,13 @@ class DataValidator:
 
         warning_columns = missing_percentages[missing_percentages > threshold_warn]
 
-        error_columns = (
-            missing_percentages[missing_percentages > threshold_error]
-            if threshold_error is not None
-            else pd.Series(dtype=float)
-        )
+        if threshold_error is not None:
+
+            error_columns = missing_percentages[missing_percentages > threshold_error]
+
+        else:
+
+            error_columns = pd.Series(dtype=float)
 
         if len(warning_columns) > 0:
 
@@ -321,25 +356,38 @@ class DataValidator:
             .head(15)
         )
 
+        columns_all_missing = (
+            missing_percentages[missing_percentages == 1.0].index.astype(str).tolist()
+        )
+
+        if columns_all_missing:
+
+            self._add_warning(
+                f"{len(columns_all_missing)} columns contain " "only missing values."
+            )
+
+        total_cells = len(self.df) * len(self.df.columns)
+
+        total_missing = int(missing_counts.sum())
+
+        missing_percentage = total_missing / total_cells if total_cells > 0 else 0.0
+
         return {
             "total_columns": int(len(self.df.columns)),
             "columns_with_missing": int(len(columns_with_missing)),
             "columns_above_warning_threshold": int(len(warning_columns)),
             "columns_above_error_threshold": int(len(error_columns)),
-            "total_missing_values": int(missing_counts.sum()),
-            "missing_percentage": float(
-                missing_counts.sum() / (len(self.df) * len(self.df.columns))
-                if len(self.df.columns) > 0
-                else 0.0
-            ),
+            "total_missing_values": total_missing,
+            "missing_percentage": float(missing_percentage),
             "top_missing": {
                 str(column): float(value) for column, value in top_missing.items()
             },
+            "columns_all_missing": columns_all_missing,
         }
 
-    # -----------------------------------------------------
-    # Data Type Validation
-    # -----------------------------------------------------
+    # =====================================================
+    # DATA TYPE VALIDATION
+    # =====================================================
 
     def check_dtypes(self) -> dict[str, Any]:
         """Analyze numeric, categorical and other data types."""
@@ -354,12 +402,14 @@ class DataValidator:
 
         boolean_columns = self.df.select_dtypes(include=["bool"]).columns.tolist()
 
-        numeric_columns = [col for col in numeric_columns if col not in boolean_columns]
+        numeric_columns = [
+            column for column in numeric_columns if column not in boolean_columns
+        ]
 
         other_columns = [
-            col
-            for col in self.df.columns
-            if col not in (numeric_columns + categorical_columns + boolean_columns)
+            column
+            for column in self.df.columns
+            if column not in (numeric_columns + categorical_columns + boolean_columns)
         ]
 
         return {
@@ -372,21 +422,27 @@ class DataValidator:
             },
             "numeric_columns": numeric_columns,
             "categorical_columns": categorical_columns,
+            "boolean_columns": boolean_columns,
             "other_columns": other_columns,
         }
 
-    # -----------------------------------------------------
-    # Duplicate Validation
-    # -----------------------------------------------------
+    # =====================================================
+    # DUPLICATE VALIDATION
+    # =====================================================
 
     def check_duplicates(self) -> dict[str, Any]:
-        """Identify duplicate records."""
+        """Identify completely duplicated records."""
+
+        if self.df.empty:
+
+            return {
+                "n_duplicates": 0,
+                "duplicate_percentage": 0.0,
+            }
 
         duplicate_count = int(self.df.duplicated().sum())
 
-        duplicate_percentage = (
-            duplicate_count / len(self.df) if len(self.df) > 0 else 0.0
-        )
+        duplicate_percentage = duplicate_count / len(self.df)
 
         if duplicate_count > 0:
 
@@ -397,9 +453,9 @@ class DataValidator:
             "duplicate_percentage": float(duplicate_percentage),
         }
 
-    # -----------------------------------------------------
-    # ID Validation
-    # -----------------------------------------------------
+    # =====================================================
+    # ID VALIDATION
+    # =====================================================
 
     def check_id_column(
         self,
@@ -416,6 +472,12 @@ class DataValidator:
 
             return {}
 
+        if list(self.df.columns).count(id_col) > 1:
+
+            self._add_error(f"ID column '{id_col}' is duplicated.")
+
+            return {}
+
         id_series = self.df[id_col]
 
         null_count = int(id_series.isna().sum())
@@ -429,7 +491,7 @@ class DataValidator:
         if null_count > 0:
 
             self._add_error(
-                f"ID column '{id_col}' contains {null_count:,} null values."
+                f"ID column '{id_col}' contains " f"{null_count:,} null values."
             )
 
         if duplicate_count > 0:
@@ -448,9 +510,9 @@ class DataValidator:
             "unique_ratio": float(unique_count / row_count if row_count > 0 else 0.0),
         }
 
-    # -----------------------------------------------------
-    # Infinite Values
-    # -----------------------------------------------------
+    # =====================================================
+    # INFINITE VALUE VALIDATION
+    # =====================================================
 
     def check_infinite_values(self) -> dict[str, Any]:
         """Check numeric columns for positive or negative infinity."""
@@ -464,39 +526,89 @@ class DataValidator:
                 "columns_with_infinity": {},
             }
 
-        infinite_mask = pd.DataFrame(
-            np.isinf(
-                numeric_df.to_numpy(
-                    dtype=np.float64,
-                    na_value=np.nan,
+        infinite_counts = {}
+
+        for column in numeric_df.columns:
+
+            series = numeric_df[column]
+
+            try:
+
+                count = int(
+                    np.isinf(
+                        series.to_numpy(
+                            dtype=np.float64,
+                            na_value=np.nan,
+                        )
+                    ).sum()
                 )
-            ),
-            index=numeric_df.index,
-            columns=numeric_df.columns,
-        )
 
-        infinite_counts = infinite_mask.sum()
+            except (TypeError, ValueError, OverflowError):
 
-        columns_with_infinity = infinite_counts[infinite_counts > 0]
+                logger.warning(
+                    "Could not inspect infinite values in column '%s'.",
+                    column,
+                )
 
-        if len(columns_with_infinity) > 0:
+                continue
+
+            if count > 0:
+                infinite_counts[str(column)] = count
+
+        total_infinite = sum(infinite_counts.values())
+
+        if total_infinite > 0:
 
             self._add_error(
-                f"Infinite values found in "
-                f"{len(columns_with_infinity)} numeric columns."
+                f"Infinite values found in " f"{len(infinite_counts)} numeric columns."
             )
 
         return {
-            "total_infinite_values": int(infinite_counts.sum()),
-            "columns_with_infinity": {
-                str(column): int(count)
-                for column, count in columns_with_infinity.items()
-            },
+            "total_infinite_values": int(total_infinite),
+            "columns_with_infinity": infinite_counts,
         }
 
-    # -----------------------------------------------------
-    # Run All Checks
-    # -----------------------------------------------------
+    # =====================================================
+    # CONSTANT COLUMN VALIDATION
+    # =====================================================
+
+    def check_constant_columns(self) -> dict[str, Any]:
+        """
+        Identify columns containing only one distinct value.
+
+        Missing values are excluded when calculating
+        distinct values.
+        """
+
+        constant_columns = []
+
+        for column in self.df.columns:
+
+            # Avoid ambiguous selections when column names
+            # are duplicated.
+            if list(self.df.columns).count(column) > 1:
+                continue
+
+            unique_count = self.df[column].nunique(dropna=True)
+
+            if unique_count <= 1:
+                constant_columns.append(str(column))
+
+        if constant_columns:
+
+            self._add_warning(
+                f"{len(constant_columns)} constant or "
+                "entirely missing columns detected."
+            )
+
+        return {
+            "n_constant_columns": len(constant_columns),
+            "constant_columns": constant_columns,
+        }
+
+    # =====================================================
+    # RUN ALL CHECKS
+    # =====================================================
 
     def run_all(self) -> dict[str, Any]:
         """
@@ -506,7 +618,6 @@ class DataValidator:
         """
 
         self.errors = []
-
         self.warnings = []
 
         console.print("\n[bold cyan]DATA QUALITY VALIDATION[/bold cyan]\n")
@@ -520,25 +631,24 @@ class DataValidator:
             "duplicates": self.check_duplicates(),
             "id_column": self.check_id_column(),
             "infinite_values": self.check_infinite_values(),
+            "constant_columns": self.check_constant_columns(),
         }
 
         results["errors"] = self.errors.copy()
-
         results["warnings"] = self.warnings.copy()
 
         results["validation_passed"] = len(self.errors) == 0
 
         results["n_errors"] = len(self.errors)
-
         results["n_warnings"] = len(self.warnings)
 
         self._display(results)
 
         return results
 
-    # -----------------------------------------------------
-    # Display Report
-    # -----------------------------------------------------
+    # =====================================================
+    # DISPLAY REPORT
+    # =====================================================
 
     def _display(
         self,
@@ -556,7 +666,10 @@ class DataValidator:
             f"Memory: {shape['memory_mb']:.2f} MB"
         )
 
-        # Target distribution
+        # -------------------------------------------------
+        # Target Distribution
+        # -------------------------------------------------
+
         target = results["target"]
 
         if target:
@@ -564,7 +677,6 @@ class DataValidator:
             table = Table(title="Target Distribution")
 
             table.add_column("Metric")
-
             table.add_column("Value", justify="right")
 
             table.add_row(
@@ -593,7 +705,10 @@ class DataValidator:
 
             console.print(table)
 
-        # Missing values
+        # -------------------------------------------------
+        # Missing Values
+        # -------------------------------------------------
+
         missing = results["missing"]
 
         console.print("\n[bold]MISSING VALUES[/bold]")
@@ -604,12 +719,17 @@ class DataValidator:
 
         console.print(f"Total missing values: " f"{missing['total_missing_values']:,}")
 
+        console.print(f"Missing percentage: " f"{missing['missing_percentage']:.2%}")
+
         console.print(
             f"Columns above warning threshold: "
             f"{missing['columns_above_warning_threshold']}"
         )
 
-        # Data types
+        # -------------------------------------------------
+        # Data Types
+        # -------------------------------------------------
+
         dtypes = results["dtypes"]
 
         console.print("\n[bold]DATA TYPES[/bold]")
@@ -621,14 +741,20 @@ class DataValidator:
             f"Other: {dtypes['other']}"
         )
 
+        # -------------------------------------------------
         # Duplicates
+        # -------------------------------------------------
+
         duplicates = results["duplicates"]
 
         console.print("\n[bold]DUPLICATE RECORDS[/bold]")
 
-        console.print(f"Duplicate rows: {duplicates['n_duplicates']:,}")
+        console.print(f"Duplicate rows: " f"{duplicates['n_duplicates']:,}")
 
-        # IDs
+        # -------------------------------------------------
+        # Applicant IDs
+        # -------------------------------------------------
+
         id_info = results["id_column"]
 
         if id_info:
@@ -636,10 +762,15 @@ class DataValidator:
             console.print("\n[bold]APPLICANT ID[/bold]")
 
             console.print(
-                f"Unique IDs: {id_info['n_unique']:,} / " f"{id_info['n_rows']:,}"
+                f"Unique IDs: " f"{id_info['n_unique']:,} / " f"{id_info['n_rows']:,}"
             )
 
-        # Infinite values
+            console.print(f"Duplicate IDs: " f"{id_info['n_duplicates']:,}")
+
+        # -------------------------------------------------
+        # Infinite Values
+        # -------------------------------------------------
+
         infinity = results["infinite_values"]
 
         console.print("\n[bold]INFINITE VALUES[/bold]")
@@ -648,7 +779,20 @@ class DataValidator:
             f"Total infinite values: " f"{infinity['total_infinite_values']:,}"
         )
 
+        # -------------------------------------------------
+        # Constant Columns
+        # -------------------------------------------------
+
+        constants = results["constant_columns"]
+
+        console.print("\n[bold]CONSTANT COLUMNS[/bold]")
+
+        console.print(f"Constant columns: " f"{constants['n_constant_columns']}")
+
+        # -------------------------------------------------
         # Errors
+        # -------------------------------------------------
+
         if results["errors"]:
 
             console.print("\n[bold red]VALIDATION ERRORS[/bold red]")
@@ -657,7 +801,10 @@ class DataValidator:
 
                 console.print(f"[red] - {error}[/red]")
 
+        # -------------------------------------------------
         # Warnings
+        # -------------------------------------------------
+
         if results["warnings"]:
 
             console.print("\n[bold yellow]VALIDATION WARNINGS[/bold yellow]")
@@ -666,7 +813,10 @@ class DataValidator:
 
                 console.print(f"[yellow] - {warning}[/yellow]")
 
-        # Final status
+        # -------------------------------------------------
+        # Final Status
+        # -------------------------------------------------
+
         console.print()
 
         if results["validation_passed"]:
@@ -680,9 +830,9 @@ class DataValidator:
         console.print()
 
 
-# ---------------------------------------------------------
-# CLI Entry Point
-# ---------------------------------------------------------
+# =========================================================
+# CLI ENTRY POINT
+# =========================================================
 
 
 def main() -> None:
@@ -693,7 +843,6 @@ def main() -> None:
     df = load_train(config)
 
     target_column = config["data"]["target_column"]
-
     id_column = config["data"]["id_column"]
 
     validator = DataValidator(
