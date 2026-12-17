@@ -6,22 +6,37 @@ Supports loading the Home Credit dataset:
 - application_test.csv
 - Supplementary datasets
 
-Provides memory-efficient DataFrame loading.
+Provides memory-efficient DataFrame loading and validation.
 """
 
 from __future__ import annotations
 
+import logging
 import time
+
 from pathlib import Path
-from typing import Optional, Any
+from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
 import yaml
 
+logger = logging.getLogger(__name__)
+
+
 DEFAULT_CONFIG_PATH = Path("configs/config.yaml")
 
 MAX_CATEGORICAL_UNIQUES = 100
+
+REQUIRED_CONFIG_SECTIONS = (
+    "paths",
+    "data",
+)
+
+REQUIRED_PATH_KEYS = (
+    "raw",
+    "features",
+)
 
 
 # ============================================================
@@ -33,7 +48,7 @@ def load_config(
     config_path: str | Path = DEFAULT_CONFIG_PATH,
 ) -> dict[str, Any]:
     """
-    Load project configuration from YAML.
+    Load and validate project configuration from YAML.
 
     Parameters
     ----------
@@ -43,7 +58,7 @@ def load_config(
     Returns
     -------
     dict
-        Project configuration.
+        Validated project configuration.
     """
 
     config_path = Path(config_path)
@@ -53,8 +68,15 @@ def load_config(
             f"Configuration file not found: {config_path.resolve()}"
         )
 
+    if not config_path.is_file():
+        raise ValueError(f"Expected a configuration file: {config_path}")
+
     try:
-        with config_path.open("r", encoding="utf-8") as file:
+        with config_path.open(
+            "r",
+            encoding="utf-8",
+        ) as file:
+
             config = yaml.safe_load(file)
 
     except yaml.YAMLError as exc:
@@ -63,20 +85,60 @@ def load_config(
     if not isinstance(config, dict):
         raise ValueError("Configuration file must contain a YAML dictionary.")
 
-    required_sections = ["paths", "data"]
+    # --------------------------------------------------------
+    # Validate top-level sections
+    # --------------------------------------------------------
 
-    for section in required_sections:
+    for section in REQUIRED_CONFIG_SECTIONS:
+
         if section not in config:
             raise KeyError(f"Missing '{section}' section in configuration.")
 
-    if "raw" not in config["paths"].get("data", {}):
-        raise KeyError("Configuration must define paths.data.raw.")
+    if not isinstance(config["paths"], dict):
+        raise TypeError("Configuration section 'paths' must be a dictionary.")
 
-    if "train_file" not in config["data"]:
-        raise KeyError("Configuration must define data.train_file.")
+    if not isinstance(config["data"], dict):
+        raise TypeError("Configuration section 'data' must be a dictionary.")
 
-    if "test_file" not in config["data"]:
-        raise KeyError("Configuration must define data.test_file.")
+    if not isinstance(config["paths"].get("data"), dict):
+        raise KeyError("Configuration must define paths.data.")
+
+    data_paths = config["paths"]["data"]
+
+    for key in REQUIRED_PATH_KEYS:
+
+        if key not in data_paths:
+            raise KeyError(f"Configuration must define paths.data.{key}.")
+
+    # --------------------------------------------------------
+    # Validate dataset configuration
+    # --------------------------------------------------------
+
+    for key in ("train_file", "test_file"):
+
+        if key not in config["data"]:
+            raise KeyError(f"Configuration must define data.{key}.")
+
+        if not isinstance(config["data"][key], str):
+            raise TypeError(f"data.{key} must be a string.")
+
+    supplementary = config["data"].get(
+        "supplementary",
+        {},
+    )
+
+    if not isinstance(supplementary, dict):
+        raise TypeError("data.supplementary must be a dictionary.")
+
+    for name, filename in supplementary.items():
+
+        if not isinstance(filename, str) or not filename.strip():
+            raise ValueError(f"Invalid filename for supplementary dataset '{name}'.")
+
+    logger.info(
+        "Configuration loaded successfully from %s",
+        config_path.resolve(),
+    )
 
     return config
 
@@ -104,12 +166,21 @@ def log_memory_usage(
     name: str = "DataFrame",
 ) -> None:
     """
-    Print DataFrame memory usage.
+    Log DataFrame memory usage.
     """
 
     memory_mb = get_memory_usage(df)
 
-    print(f"   {name} memory usage: {memory_mb:.2f} MB")
+    logger.info(
+        "%s memory usage: %.2f MB",
+        name,
+        memory_mb,
+    )
+
+
+# ============================================================
+# NUMERIC OPTIMIZATION
+# ============================================================
 
 
 def optimize_numeric_dtypes(
@@ -118,8 +189,15 @@ def optimize_numeric_dtypes(
     """
     Downcast numeric columns to reduce memory usage.
 
-    Preserves missing values and avoids converting
-    floating-point columns into integer columns.
+    Integer columns are downcast only when their values
+    fit safely inside the target integer dtype.
+
+    Floating-point columns are converted to float32 only
+    when the conversion remains finite.
+
+    Note:
+        float32 conversion can introduce small precision
+        differences compared with float64.
     """
 
     if not isinstance(df, pd.DataFrame):
@@ -129,25 +207,35 @@ def optimize_numeric_dtypes(
 
         dtype = df[column].dtype
 
-        # Skip boolean and non-numeric columns.
+        # ----------------------------------------------------
+        # Skip booleans and non-numeric columns
+        # ----------------------------------------------------
+
         if pd.api.types.is_bool_dtype(dtype) or not pd.api.types.is_numeric_dtype(
             dtype
         ):
             continue
 
+        # ----------------------------------------------------
+        # Integer optimization
+        # ----------------------------------------------------
+
         if pd.api.types.is_integer_dtype(dtype):
 
             minimum = df[column].min()
+
             maximum = df[column].max()
 
             if pd.isna(minimum) or pd.isna(maximum):
                 continue
 
-            for target_dtype in (
+            target_dtypes = (
                 np.int8,
                 np.int16,
                 np.int32,
-            ):
+            )
+
+            for target_dtype in target_dtypes:
 
                 limits = np.iinfo(target_dtype)
 
@@ -157,23 +245,38 @@ def optimize_numeric_dtypes(
 
                     break
 
+        # ----------------------------------------------------
+        # Floating-point optimization
+        # ----------------------------------------------------
+
         elif pd.api.types.is_float_dtype(dtype):
 
-            # float16 can lose too much precision.
-            # Use float32 where the values are safely representable.
             minimum = df[column].min()
+
             maximum = df[column].max()
 
             if pd.isna(minimum) or pd.isna(maximum):
                 continue
 
-            limits = np.finfo(np.float32)
+            float32_limit = np.finfo(np.float32).max
 
-            if minimum >= -limits.max and maximum <= limits.max:
+            if minimum < -float32_limit or maximum > float32_limit:
+                continue
 
-                df[column] = df[column].astype(np.float32)
+            # Check whether conversion produces infinities.
+            converted = df[column].astype(np.float32)
+
+            if np.isinf(converted.to_numpy()).any():
+                continue
+
+            df[column] = converted
 
     return df
+
+
+# ============================================================
+# CATEGORICAL OPTIMIZATION
+# ============================================================
 
 
 def optimize_categorical_dtypes(
@@ -183,7 +286,7 @@ def optimize_categorical_dtypes(
     """
     Convert low-cardinality object/string columns to category.
 
-    High-cardinality text columns are left unchanged.
+    High-cardinality columns remain unchanged.
     """
 
     if not isinstance(df, pd.DataFrame):
@@ -192,15 +295,25 @@ def optimize_categorical_dtypes(
     if max_unique < 1:
         raise ValueError("max_unique must be at least 1.")
 
-    for column in df.select_dtypes(include=["object", "string"]).columns:
+    object_columns = df.select_dtypes(include=["object", "string"]).columns
+
+    for column in object_columns:
 
         unique_count = df[column].nunique(dropna=True)
+
+        if unique_count == 0:
+            continue
 
         if unique_count <= max_unique:
 
             df[column] = df[column].astype("category")
 
     return df
+
+
+# ============================================================
+# COMPLETE MEMORY OPTIMIZATION
+# ============================================================
 
 
 def optimize_dataframe(
@@ -214,9 +327,9 @@ def optimize_dataframe(
     if not isinstance(df, pd.DataFrame):
         raise TypeError("Input must be a pandas DataFrame.")
 
-    df = optimize_numeric_dtypes(df)
+    optimize_numeric_dtypes(df)
 
-    df = optimize_categorical_dtypes(
+    optimize_categorical_dtypes(
         df,
         max_unique=categorical_max_unique,
     )
@@ -246,10 +359,11 @@ def reduce_memory(
         (start_memory - end_memory) / start_memory * 100 if start_memory > 0 else 0.0
     )
 
-    print(
-        f"   Memory: {start_memory:.2f} MB -> "
-        f"{end_memory:.2f} MB "
-        f"({reduction:.2f}% reduction)"
+    logger.info(
+        "Memory optimization: %.2f MB -> %.2f MB (%.2f%% reduction)",
+        start_memory,
+        end_memory,
+        reduction,
     )
 
     return df
@@ -269,6 +383,19 @@ def load_csv(
     Load a CSV file with optional memory optimization.
 
     Additional keyword arguments are passed to pandas.read_csv.
+
+    Parameters
+    ----------
+    path:
+        CSV file path.
+
+    optimize:
+        Whether to optimize memory usage.
+
+    Returns
+    -------
+    pd.DataFrame
+        Loaded DataFrame.
     """
 
     path = Path(path)
@@ -279,11 +406,25 @@ def load_csv(
     if not path.is_file():
         raise ValueError(f"Expected a file but received a directory: {path}")
 
-    print(f"Loading {path.name}...")
+    if path.suffix.lower() != ".csv":
+        raise ValueError(f"Expected a CSV file but received: {path.name}")
+
+    logger.info(
+        "Loading dataset: %s",
+        path.name,
+    )
 
     start_time = time.time()
 
     try:
+
+        # Default to low_memory=False to avoid mixed-type
+        # inference warnings across CSV chunks.
+        read_csv_kwargs.setdefault(
+            "low_memory",
+            False,
+        )
+
         df = pd.read_csv(
             path,
             **read_csv_kwargs,
@@ -295,20 +436,33 @@ def load_csv(
     except pd.errors.ParserError as exc:
         raise ValueError(f"Unable to parse CSV file: {path}") from exc
 
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Unable to decode CSV file: {path}") from exc
+
     if df.empty:
         raise ValueError(f"Dataset contains no rows: {path}")
 
     if df.columns.duplicated().any():
+
         duplicates = df.columns[df.columns.duplicated()].tolist()
 
         raise ValueError(f"Duplicate columns found in {path.name}: {duplicates}")
 
     if optimize:
+
         reduce_memory(df)
 
     elapsed = time.time() - start_time
 
-    print(f"   Loaded in {elapsed:.2f}s | " f"Shape: {df.shape}")
+    memory_mb = get_memory_usage(df)
+
+    logger.info(
+        "Loaded %s | Shape: %s | Memory: %.2f MB | Time: %.2fs",
+        path.name,
+        df.shape,
+        memory_mb,
+        elapsed,
+    )
 
     return df
 
@@ -321,13 +475,20 @@ def load_csv(
 def _get_raw_directory(
     config: dict[str, Any],
 ) -> Path:
-    """Resolve the raw data directory."""
+    """
+    Resolve the raw data directory.
+    """
 
     try:
+
         raw_dir = config["paths"]["data"]["raw"]
 
     except (KeyError, TypeError) as exc:
+
         raise KeyError("Missing paths.data.raw in configuration.") from exc
+
+    if not raw_dir:
+        raise ValueError("paths.data.raw cannot be empty.")
 
     return Path(raw_dir)
 
@@ -336,10 +497,14 @@ def _resolve_dataset_path(
     filename: str,
     config: dict[str, Any],
 ) -> Path:
-    """Resolve a dataset filename relative to raw directory."""
+    """
+    Resolve a dataset filename relative to raw directory.
 
-    if not filename:
-        raise ValueError("Dataset filename cannot be empty.")
+    Absolute paths are supported.
+    """
+
+    if not isinstance(filename, str) or not filename.strip():
+        raise ValueError("Dataset filename must be a non-empty string.")
 
     filename = Path(filename)
 
@@ -347,6 +512,30 @@ def _resolve_dataset_path(
         return filename
 
     return _get_raw_directory(config) / filename
+
+
+# ============================================================
+# CONFIGURATION HELPER
+# ============================================================
+
+
+def _get_config(
+    config: Optional[dict[str, Any]],
+) -> dict[str, Any]:
+    """
+    Return supplied configuration or load the default.
+    """
+
+    if config is None:
+        config = load_config()
+
+    if not isinstance(config, dict):
+        raise TypeError("Configuration must be a dictionary.")
+
+    if "data" not in config:
+        raise KeyError("Configuration is missing the data section.")
+
+    return config
 
 
 # ============================================================
@@ -361,25 +550,40 @@ def load_train(
     Load application_train.csv.
     """
 
-    if config is None:
-        config = load_config()
+    config = _get_config(config)
 
-    filename = config["data"]["train_file"]
+    filename = config["data"].get("train_file")
+
+    if not filename:
+        raise KeyError("Configuration must define data.train_file.")
 
     path = _resolve_dataset_path(
         filename,
         config,
     )
 
-    print("\nLoading training dataset...")
+    logger.info("Loading training dataset.")
 
     df = load_csv(path)
 
-    if "TARGET" not in df.columns:
-        raise ValueError("Training dataset does not contain TARGET column.")
+    required_columns = {
+        "SK_ID_CURR",
+        "TARGET",
+    }
 
-    if "SK_ID_CURR" not in df.columns:
-        raise ValueError("Training dataset does not contain SK_ID_CURR.")
+    missing = required_columns - set(df.columns)
+
+    if missing:
+        raise ValueError(f"Training dataset is missing columns: {sorted(missing)}")
+
+    if df["SK_ID_CURR"].isna().any():
+        raise ValueError("Training dataset contains missing SK_ID_CURR values.")
+
+    if df["SK_ID_CURR"].duplicated().any():
+        raise ValueError("Training dataset contains duplicate SK_ID_CURR values.")
+
+    if df["TARGET"].isna().any():
+        raise ValueError("Training dataset contains missing TARGET values.")
 
     return df
 
@@ -391,17 +595,19 @@ def load_test(
     Load application_test.csv.
     """
 
-    if config is None:
-        config = load_config()
+    config = _get_config(config)
 
-    filename = config["data"]["test_file"]
+    filename = config["data"].get("test_file")
+
+    if not filename:
+        raise KeyError("Configuration must define data.test_file.")
 
     path = _resolve_dataset_path(
         filename,
         config,
     )
 
-    print("\nLoading test dataset...")
+    logger.info("Loading test dataset.")
 
     df = load_csv(path)
 
@@ -410,6 +616,12 @@ def load_test(
 
     if "TARGET" in df.columns:
         raise ValueError("Test dataset unexpectedly contains TARGET column.")
+
+    if df["SK_ID_CURR"].isna().any():
+        raise ValueError("Test dataset contains missing SK_ID_CURR values.")
+
+    if df["SK_ID_CURR"].duplicated().any():
+        raise ValueError("Test dataset contains duplicate SK_ID_CURR values.")
 
     return df
 
@@ -424,8 +636,7 @@ def load_supplementary(
     Supported names are defined in config.yaml.
     """
 
-    if config is None:
-        config = load_config()
+    config = _get_config(config)
 
     supplementary = config["data"].get(
         "supplementary",
@@ -433,6 +644,7 @@ def load_supplementary(
     )
 
     if name not in supplementary:
+
         raise ValueError(
             f"Unknown supplementary table: '{name}'. "
             f"Available tables: {list(supplementary.keys())}"
@@ -443,7 +655,10 @@ def load_supplementary(
         config,
     )
 
-    print(f"\nLoading supplementary table: {name}")
+    logger.info(
+        "Loading supplementary table: %s",
+        name,
+    )
 
     return load_csv(path)
 
@@ -463,14 +678,13 @@ def load_all(
     and all supplementary datasets.
     """
 
-    if config is None:
-        config = load_config()
+    config = _get_config(config)
 
-    print("=" * 65)
-    print("LOADING HOME CREDIT DATASETS")
-    print("=" * 65)
+    logger.info("Starting Home Credit dataset loading.")
 
-    data = {}
+    start_time = time.time()
+
+    data: dict[str, pd.DataFrame] = {}
 
     data["train"] = load_train(config)
 
@@ -488,19 +702,36 @@ def load_all(
             config,
         )
 
-    print("\n" + "=" * 65)
-    print("DATA LOADING SUMMARY")
-    print("=" * 65)
+    # --------------------------------------------------------
+    # Loading summary
+    # --------------------------------------------------------
+
+    summary_rows = []
 
     for name, df in data.items():
 
-        print(
-            f"{name:30s} | "
-            f"Shape: {str(df.shape):18s} | "
-            f"Memory: {get_memory_usage(df):.2f} MB"
+        summary_rows.append(
+            {
+                "dataset": name,
+                "rows": len(df),
+                "columns": df.shape[1],
+                "memory_mb": get_memory_usage(df),
+            }
         )
 
-    print("=" * 65)
+    summary = pd.DataFrame(summary_rows)
+
+    logger.info(
+        "\n%s",
+        summary.to_string(index=False),
+    )
+
+    elapsed = time.time() - start_time
+
+    logger.info(
+        "All datasets loaded successfully in %.2f seconds.",
+        elapsed,
+    )
 
     return data
 
@@ -524,8 +755,30 @@ def load_home_credit_dataset(
 # CLI ENTRY POINT
 # ============================================================
 
-if __name__ == "__main__":
+
+def main() -> None:
+    """
+    Load all datasets and display a summary.
+    """
 
     datasets = load_all()
 
     print("\nAll datasets loaded successfully.")
+
+    for name, df in datasets.items():
+
+        print(
+            f"{name:30s} | "
+            f"Shape: {df.shape} | "
+            f"Memory: {get_memory_usage(df):.2f} MB"
+        )
+
+
+if __name__ == "__main__":
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    )
+
+    main()

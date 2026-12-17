@@ -2,13 +2,13 @@
 Optuna hyperparameter tuning for LightGBM Credit Risk Model.
 
 Features:
-    - Bayesian hyperparameter optimization using TPE
+    - Bayesian optimization using TPE
     - Stratified K-Fold cross-validation
     - Median pruning
     - Early stopping
     - MLflow experiment tracking
     - Out-of-fold predictions
-    - Final model persistence
+    - Final model training on 100% of training data
     - Feature metadata persistence
     - Training reports
 """
@@ -25,10 +25,12 @@ from typing import Any
 import joblib
 import lightgbm as lgb
 import mlflow
+import mlflow.lightgbm
 import numpy as np
 import optuna
 import pandas as pd
 
+from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import StratifiedKFold
 
 from src.models.utils import (
@@ -98,7 +100,6 @@ def ensure_directories() -> None:
         OOF_DIR,
         MLFLOW_TRACKING_DIR,
     ]:
-
         directory.mkdir(
             parents=True,
             exist_ok=True,
@@ -116,42 +117,37 @@ def make_json_serializable(
     """Convert NumPy and other objects into JSON-compatible values."""
 
     if isinstance(value, dict):
-
         return {str(key): make_json_serializable(item) for key, item in value.items()}
 
     if isinstance(value, (list, tuple)):
-
         return [make_json_serializable(item) for item in value]
 
     if isinstance(value, np.ndarray):
-
         return value.tolist()
 
     if isinstance(value, np.integer):
-
         return int(value)
 
     if isinstance(value, np.floating):
-
         if not np.isfinite(value):
             return None
 
         return float(value)
 
     if isinstance(value, np.bool_):
-
         return bool(value)
 
     if isinstance(value, float):
-
         if not np.isfinite(value):
             return None
 
         return value
 
     if isinstance(value, Path):
-
         return str(value)
+
+    if value is pd.NA:
+        return None
 
     return value
 
@@ -171,20 +167,26 @@ def save_json(
 
     temporary_path = path.with_suffix(path.suffix + ".tmp")
 
-    with open(
-        temporary_path,
-        "w",
-        encoding="utf-8",
-    ) as file:
+    try:
+        with temporary_path.open(
+            "w",
+            encoding="utf-8",
+        ) as file:
 
-        json.dump(
-            make_json_serializable(data),
-            file,
-            indent=4,
-            allow_nan=False,
-        )
+            json.dump(
+                make_json_serializable(data),
+                file,
+                indent=4,
+                allow_nan=False,
+            )
 
-    temporary_path.replace(path)
+        temporary_path.replace(path)
+
+    except Exception:
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+        raise
 
 
 # =========================================================
@@ -221,7 +223,6 @@ def log_metrics_safely(
             numeric_value = float(value)
 
             if np.isfinite(numeric_value):
-
                 mlflow.log_metric(
                     f"{prefix}{name}",
                     numeric_value,
@@ -241,35 +242,31 @@ def validate_training_inputs(
     """Validate features, target and cross-validation settings."""
 
     if not isinstance(X, pd.DataFrame):
-
         raise TypeError("X must be a pandas DataFrame.")
 
     if X.empty:
-
         raise ValueError("Feature matrix cannot be empty.")
 
     if X.columns.duplicated().any():
-
         raise ValueError("Feature matrix contains duplicate columns.")
 
     y = np.asarray(y)
 
     if y.ndim != 1:
-
         raise ValueError("Target must be one-dimensional.")
 
     if len(X) != len(y):
-
         raise ValueError("Feature and target lengths do not match.")
 
-    if not np.isin(y, [0, 1]).all():
+    if pd.isna(y).any():
+        raise ValueError("Target contains missing values.")
 
+    if not np.isin(y, [0, 1]).all():
         raise ValueError("Target must contain only binary labels 0 and 1.")
 
     y = y.astype(np.int32)
 
     if n_folds < 2:
-
         raise ValueError("At least two folds are required.")
 
     class_counts = np.bincount(
@@ -278,14 +275,12 @@ def validate_training_inputs(
     )
 
     if class_counts.min() < n_folds:
-
         raise ValueError(
             "Each target class must contain at least "
             f"{n_folds} samples. Found: {class_counts.tolist()}"
         )
 
     if X.isna().all().any():
-
         columns = X.columns[X.isna().all()].tolist()
 
         raise ValueError(f"Entirely missing features detected: {columns}")
@@ -300,7 +295,6 @@ def validate_training_inputs(
         )
 
         if np.isinf(values).any():
-
             raise ValueError("Feature matrix contains infinite values.")
 
     return y
@@ -317,9 +311,8 @@ def prepare_lightgbm_features(
     """
     Prepare categorical features for LightGBM.
 
-    Missing categories are preserved as missing values.
-    Existing pandas categorical columns retain their
-    category vocabulary.
+    Categorical columns are converted into pandas category dtype.
+    Missing categories receive a consistent category token.
     """
 
     X = X.copy()
@@ -335,10 +328,9 @@ def prepare_lightgbm_features(
             pd.CategoricalDtype,
         ):
 
-            categories = list(X[column].cat.categories.astype(str))
+            categories = [str(value) for value in X[column].cat.categories]
 
             if MISSING_CATEGORY not in categories:
-
                 categories.append(MISSING_CATEGORY)
 
             X[column] = pd.Categorical(
@@ -353,36 +345,46 @@ def prepare_lightgbm_features(
     return X
 
 
-# =========================================================
-# OPTUNA OBJECTIVE
-# =========================================================
-
-
-def objective(
-    trial: optuna.Trial,
+def build_category_vocabularies(
     X: pd.DataFrame,
-    y: np.ndarray,
-    n_folds: int = DEFAULT_N_FOLDS,
+) -> dict[str, list[str]]:
+    """Extract categorical vocabularies for model serving."""
+
+    vocabularies = {}
+
+    for column in get_categorical_columns(X):
+
+        if isinstance(
+            X[column].dtype,
+            pd.CategoricalDtype,
+        ):
+
+            categories = [str(value) for value in X[column].cat.categories]
+
+        else:
+
+            categories = sorted(X[column].dropna().astype(str).unique().tolist())
+
+        if MISSING_CATEGORY not in categories:
+            categories.append(MISSING_CATEGORY)
+
+        vocabularies[column] = categories
+
+    return vocabularies
+
+
+# =========================================================
+# OPTUNA SEARCH SPACE
+# =========================================================
+
+
+def suggest_lgbm_params(
+    trial: optuna.Trial,
     seed: int = DEFAULT_SEED,
-) -> float:
-    """
-    Optuna objective function.
+) -> dict[str, Any]:
+    """Define LightGBM hyperparameter search space."""
 
-    Returns:
-        Mean validation ROC-AUC across folds.
-    """
-
-    y = validate_training_inputs(
-        X,
-        y,
-        n_folds,
-    )
-
-    # -----------------------------------------------------
-    # Hyperparameter search space
-    # -----------------------------------------------------
-
-    params = {
+    return {
         "objective": "binary",
         "metric": "auc",
         "boosting_type": "gbdt",
@@ -439,16 +441,42 @@ def objective(
             0.0,
             1.0,
         ),
-        "n_estimators": 1500,
+        "n_estimators": 2000,
         "random_state": seed,
         "n_jobs": -1,
         "verbosity": -1,
         "is_unbalance": True,
     }
 
-    # -----------------------------------------------------
-    # Cross-validation
-    # -----------------------------------------------------
+
+# =========================================================
+# OPTUNA OBJECTIVE
+# =========================================================
+
+
+def objective(
+    trial: optuna.Trial,
+    X: pd.DataFrame,
+    y: np.ndarray,
+    n_folds: int = DEFAULT_N_FOLDS,
+    seed: int = DEFAULT_SEED,
+) -> float:
+    """
+    Optuna objective function.
+
+    Returns mean validation ROC-AUC across folds.
+    """
+
+    y = validate_training_inputs(
+        X,
+        y,
+        n_folds,
+    )
+
+    params = suggest_lgbm_params(
+        trial,
+        seed,
+    )
 
     skf = StratifiedKFold(
         n_splits=n_folds,
@@ -458,16 +486,16 @@ def objective(
 
     fold_aucs = []
 
-    X = prepare_lightgbm_features(X)
+    fold_best_iterations = []
 
     for fold, (train_idx, val_idx) in enumerate(
         skf.split(X, y),
         start=1,
     ):
 
-        X_train = X.iloc[train_idx]
+        X_train = X.iloc[train_idx].copy()
 
-        X_val = X.iloc[val_idx]
+        X_val = X.iloc[val_idx].copy()
 
         y_train = y[train_idx]
 
@@ -482,7 +510,7 @@ def objective(
             eval_metric="auc",
             callbacks=[
                 lgb.early_stopping(
-                    stopping_rounds=50,
+                    stopping_rounds=75,
                     verbose=False,
                 )
             ],
@@ -490,33 +518,46 @@ def objective(
 
         probabilities = model.predict_proba(X_val)[:, 1]
 
-        metrics = evaluate_model(
+        if not np.all(np.isfinite(probabilities)):
+            raise RuntimeError(f"Invalid predictions in fold {fold}.")
+
+        auc = roc_auc_score(
             y_val,
             probabilities,
         )
 
-        auc = metrics["roc_auc"]
-
-        if auc is None or not np.isfinite(auc):
-
-            raise RuntimeError(f"Invalid ROC-AUC in fold {fold}.")
-
         fold_aucs.append(float(auc))
 
-        # Report after each fold so Optuna can prune
-        # unpromising trials earlier.
-        running_mean = float(np.mean(fold_aucs))
+        fold_best_iterations.append(
+            int(model.best_iteration_ or params["n_estimators"])
+        )
 
         trial.report(
-            running_mean,
+            float(auc),
             step=fold,
         )
 
         if trial.should_prune():
-
             raise optuna.TrialPruned()
 
-    return float(np.mean(fold_aucs))
+    mean_auc = float(np.mean(fold_aucs))
+
+    trial.set_user_attr(
+        "fold_aucs",
+        fold_aucs,
+    )
+
+    trial.set_user_attr(
+        "best_iterations",
+        fold_best_iterations,
+    )
+
+    trial.set_user_attr(
+        "mean_best_iteration",
+        int(np.median(fold_best_iterations)),
+    )
+
+    return mean_auc
 
 
 # =========================================================
@@ -535,24 +576,13 @@ def tune_lgbm(
     """
     Run Optuna hyperparameter optimization for LightGBM.
 
-    Args:
-        X: Training features.
-        y: Binary target.
-        n_trials: Maximum number of trials.
-        n_folds: Cross-validation folds.
-        timeout_min: Maximum tuning time in minutes.
-        seed: Random seed.
-
-    Returns:
-        Dictionary containing the best parameters and score.
+    Returns best parameters, CV score and iteration information.
     """
 
     if n_trials < 1:
-
         raise ValueError("n_trials must be at least 1.")
 
     if timeout_min <= 0:
-
         raise ValueError("timeout_min must be greater than zero.")
 
     y = validate_training_inputs(
@@ -560,6 +590,8 @@ def tune_lgbm(
         y,
         n_folds,
     )
+
+    X = prepare_lightgbm_features(X)
 
     print("\n" + "=" * 65)
     print("OPTUNA HYPERPARAMETER TUNING - LIGHTGBM")
@@ -570,10 +602,6 @@ def tune_lgbm(
         f"Folds: {n_folds} | "
         f"Timeout: {timeout_min} minutes"
     )
-
-    # -----------------------------------------------------
-    # Sampler and pruner
-    # -----------------------------------------------------
 
     sampler = optuna.samplers.TPESampler(seed=seed)
 
@@ -592,10 +620,6 @@ def tune_lgbm(
 
     start_time = time.time()
 
-    # -----------------------------------------------------
-    # Trial callback
-    # -----------------------------------------------------
-
     def trial_callback(
         current_study: optuna.Study,
         trial: optuna.Trial,
@@ -603,21 +627,13 @@ def tune_lgbm(
 
         elapsed_minutes = (time.time() - start_time) / 60
 
-        if trial.value is None:
+        score = f"{trial.value:.5f}" if trial.value is not None else "Pruned/Failed"
 
-            score = "Pruned/Failed"
-
-        else:
-
-            score = f"{trial.value:.5f}"
-
-        if current_study.best_trial is not None:
-
-            best_score = f"{current_study.best_value:.5f}"
-
-        else:
-
-            best_score = "N/A"
+        best_score = (
+            f"{current_study.best_value:.5f}"
+            if current_study.best_trial is not None
+            else "N/A"
+        )
 
         print(
             f"[{elapsed_minutes:.1f} min] "
@@ -625,10 +641,6 @@ def tune_lgbm(
             f"Score: {score} | "
             f"Best: {best_score}"
         )
-
-    # -----------------------------------------------------
-    # Run optimization
-    # -----------------------------------------------------
 
     study.optimize(
         lambda trial: objective(
@@ -654,18 +666,27 @@ def tune_lgbm(
     ]
 
     if not completed_trials:
-
-        raise RuntimeError(
-            "Optuna did not complete any successful trials. "
-            "Check the training data and LightGBM configuration."
-        )
+        raise RuntimeError("Optuna did not complete any successful trials.")
 
     best_trial = study.best_trial
+
+    best_iterations = best_trial.user_attrs.get(
+        "best_iterations",
+        [],
+    )
+
+    mean_best_iteration = int(np.median(best_iterations)) if best_iterations else 1000
 
     result = {
         "best_auc": float(best_trial.value),
         "best_params": best_trial.params,
         "best_trial": int(best_trial.number),
+        "best_iterations": best_iterations,
+        "final_n_estimators": mean_best_iteration,
+        "fold_aucs": best_trial.user_attrs.get(
+            "fold_aucs",
+            [],
+        ),
         "n_trials_completed": len(completed_trials),
         "n_trials_pruned": sum(
             trial.state == optuna.trial.TrialState.PRUNED for trial in study.trials
@@ -686,6 +707,8 @@ def tune_lgbm(
 
     print(f"Best trial: {result['best_trial']}")
 
+    print(f"Final estimators: {result['final_n_estimators']}")
+
     print(f"Completed trials: {result['n_trials_completed']}")
 
     print(f"Pruned trials: {result['n_trials_pruned']}")
@@ -697,7 +720,6 @@ def tune_lgbm(
     print("\nBest parameters:")
 
     for key, value in best_trial.params.items():
-
         print(f"  {key}: {value}")
 
     return result
@@ -714,30 +736,11 @@ def build_tuned_metadata(
     seed: int,
     best_auc: float,
 ) -> dict[str, Any]:
-    """Create metadata for the tuned LightGBM model."""
+    """Create metadata compatible with model serving."""
 
     categorical_columns = get_categorical_columns(X)
 
-    category_vocabularies = {}
-
-    for column in categorical_columns:
-
-        if isinstance(
-            X[column].dtype,
-            pd.CategoricalDtype,
-        ):
-
-            vocabulary = [str(value) for value in X[column].cat.categories]
-
-        else:
-
-            vocabulary = sorted(X[column].dropna().astype(str).unique().tolist())
-
-        if MISSING_CATEGORY not in vocabulary:
-
-            vocabulary.append(MISSING_CATEGORY)
-
-        category_vocabularies[column] = vocabulary
+    category_vocabularies = build_category_vocabularies(X)
 
     defaults = get_feature_defaults(
         X,
@@ -772,18 +775,19 @@ def train_final_model(
     n_folds: int = 5,
     seed: int = DEFAULT_SEED,
     applicant_ids: np.ndarray | None = None,
+    final_n_estimators: int | None = None,
 ) -> dict[str, Any]:
     """
-    Train and evaluate the tuned LightGBM model using CV.
+    Evaluate tuned LightGBM with cross-validation,
+    then train the final model on 100% of training data.
 
     Saves:
-        - Best fold model
+        - Final model
         - OOF predictions
         - Feature metadata
         - MLflow metrics
 
-    Note:
-        The saved model is the best-performing fold model.
+    The deployed model is trained on the complete dataset.
     """
 
     y = validate_training_inputs(
@@ -799,30 +803,29 @@ def train_final_model(
         applicant_ids = np.asarray(applicant_ids)
 
         if len(applicant_ids) != len(y):
-
             raise ValueError("Applicant ID count does not match training samples.")
 
         if pd.isna(applicant_ids).any():
-
             raise ValueError("Applicant IDs contain missing values.")
 
         if pd.Series(applicant_ids).duplicated().any():
-
             raise ValueError("Applicant IDs contain duplicates.")
+
+    if final_n_estimators is None:
+        final_n_estimators = 1000
+
+    if final_n_estimators < 1:
+        raise ValueError("final_n_estimators must be positive.")
 
     print("\n" + "=" * 65)
     print("TRAINING TUNED LIGHTGBM MODEL")
     print("=" * 65)
 
-    # -----------------------------------------------------
-    # Model configuration
-    # -----------------------------------------------------
-
     params = {
         "objective": "binary",
         "metric": "auc",
         "boosting_type": "gbdt",
-        "n_estimators": 2000,
+        "n_estimators": int(final_n_estimators),
         "random_state": seed,
         "n_jobs": -1,
         "verbosity": -1,
@@ -830,17 +833,13 @@ def train_final_model(
         **best_params,
     }
 
-    # -----------------------------------------------------
-    # MLflow configuration
-    # -----------------------------------------------------
+    # Ensure selected estimator count is not overwritten
+    # by an unexpected value in best_params.
+    params["n_estimators"] = int(final_n_estimators)
 
     ensure_directories()
 
     setup_mlflow()
-
-    # -----------------------------------------------------
-    # Cross-validation
-    # -----------------------------------------------------
 
     skf = StratifiedKFold(
         n_splits=n_folds,
@@ -854,9 +853,14 @@ def train_final_model(
         dtype=np.float64,
     )
 
+    prediction_assigned = np.zeros(
+        len(X),
+        dtype=bool,
+    )
+
     fold_metrics = []
 
-    fold_models = []
+    fold_best_iterations = []
 
     training_start = time.time()
 
@@ -889,7 +893,7 @@ def train_final_model(
         )
 
         # -------------------------------------------------
-        # Train each fold
+        # CROSS-VALIDATION
         # -------------------------------------------------
 
         for fold, (train_idx, val_idx) in enumerate(
@@ -899,9 +903,9 @@ def train_final_model(
 
             print(f"\nFold {fold}/{n_folds}")
 
-            X_train = X.iloc[train_idx]
+            X_train = X.iloc[train_idx].copy()
 
-            X_val = X.iloc[val_idx]
+            X_val = X.iloc[val_idx].copy()
 
             y_train = y[train_idx]
 
@@ -925,7 +929,15 @@ def train_final_model(
 
             probabilities = model.predict_proba(X_val)[:, 1]
 
+            if not np.all(np.isfinite(probabilities)):
+                raise RuntimeError(f"Invalid predictions in fold {fold}.")
+
+            if prediction_assigned[val_idx].any():
+                raise RuntimeError(f"Duplicate OOF assignments in fold {fold}.")
+
             oof_predictions[val_idx] = probabilities
+
+            prediction_assigned[val_idx] = True
 
             metrics = evaluate_model(
                 y_val,
@@ -933,17 +945,18 @@ def train_final_model(
             )
 
             if metrics["roc_auc"] is None:
-
                 raise RuntimeError(f"ROC-AUC unavailable for fold {fold}.")
 
             fold_metrics.append(metrics)
 
-            fold_models.append(model)
+            fold_best_iterations.append(
+                int(model.best_iteration_ or final_n_estimators)
+            )
 
             print(
                 f"Fold {fold} | "
                 f"ROC-AUC: {metrics['roc_auc']:.6f} | "
-                f"KS: {metrics['ks']:.6f}"
+                f"KS: {metrics['ks']}"
             )
 
             log_metrics_safely(
@@ -952,15 +965,17 @@ def train_final_model(
             )
 
         # -------------------------------------------------
-        # Validate OOF predictions
+        # OOF VALIDATION
         # -------------------------------------------------
 
-        if not np.all(np.isfinite(oof_predictions)):
+        if not prediction_assigned.all():
+            raise RuntimeError("Some observations did not receive OOF predictions.")
 
+        if not np.all(np.isfinite(oof_predictions)):
             raise RuntimeError("OOF predictions contain missing or invalid values.")
 
         # -------------------------------------------------
-        # Overall OOF evaluation
+        # OVERALL OOF EVALUATION
         # -------------------------------------------------
 
         oof_metrics = evaluate_model(
@@ -978,53 +993,73 @@ def train_final_model(
             prefix="oof_",
         )
 
-        elapsed_seconds = time.time() - training_start
+        # -------------------------------------------------
+        # DETERMINE FINAL NUMBER OF ESTIMATORS
+        # -------------------------------------------------
 
-        mlflow.log_metric(
-            "training_time_min",
-            elapsed_seconds / 60,
+        recommended_estimators = int(np.median(fold_best_iterations))
+
+        # -------------------------------------------------
+        # TRAIN FINAL MODEL ON 100% OF DATA
+        # -------------------------------------------------
+
+        final_params = params.copy()
+
+        final_params["n_estimators"] = recommended_estimators
+
+        print("\nTraining final model on 100% of training data...")
+
+        final_model = lgb.LGBMClassifier(**final_params)
+
+        final_model.fit(
+            X,
+            y,
         )
 
         # -------------------------------------------------
-        # Select best fold model
-        # -------------------------------------------------
-
-        fold_auc_scores = [metrics["roc_auc"] for metrics in fold_metrics]
-
-        best_fold_idx = int(np.argmax(fold_auc_scores))
-
-        best_model = fold_models[best_fold_idx]
-
-        # -------------------------------------------------
-        # Save model
+        # SAVE FINAL MODEL
         # -------------------------------------------------
 
         model_path = MODELS_DIR / "lightgbm_tuned_model.pkl"
 
-        temporary_model_path = model_path.with_suffix(".tmp")
-
-        joblib.dump(
-            best_model,
-            temporary_model_path,
-            compress=3,
+        temporary_model_path = model_path.with_name(
+            f"{model_path.stem}.tmp{model_path.suffix}"
         )
 
-        temporary_model_path.replace(model_path)
+        try:
 
-        logger.info(
-            "Saved tuned model to %s",
-            model_path,
-        )
+            joblib.dump(
+                final_model,
+                temporary_model_path,
+                compress=3,
+            )
+
+            temporary_model_path.replace(model_path)
+
+        except Exception:
+
+            if temporary_model_path.exists():
+                temporary_model_path.unlink()
+
+            raise
 
         # -------------------------------------------------
-        # Save metadata
+        # SAVE FEATURE METADATA
         # -------------------------------------------------
 
         metadata = build_tuned_metadata(
             X=X,
-            best_params=best_params,
+            best_params=final_params,
             seed=seed,
             best_auc=oof_metrics["roc_auc"],
+        )
+
+        metadata.update(
+            {
+                "final_n_estimators": recommended_estimators,
+                "oof_roc_auc": oof_metrics["roc_auc"],
+                "oof_ks": oof_metrics["ks"],
+            }
         )
 
         metadata_path = MODELS_DIR / "lightgbm_tuned_metadata.json"
@@ -1035,7 +1070,7 @@ def train_final_model(
         )
 
         # -------------------------------------------------
-        # Save OOF predictions
+        # SAVE OOF PREDICTIONS
         # -------------------------------------------------
 
         oof_data = pd.DataFrame(
@@ -1055,14 +1090,23 @@ def train_final_model(
 
         oof_path = OOF_DIR / "lightgbm_tuned_oof.parquet"
 
-        temporary_oof_path = oof_path.with_suffix(".tmp.parquet")
+        temporary_oof_path = oof_path.with_name(f"{oof_path.stem}.tmp{oof_path.suffix}")
 
-        oof_data.to_parquet(
-            temporary_oof_path,
-            index=False,
-        )
+        try:
 
-        temporary_oof_path.replace(oof_path)
+            oof_data.to_parquet(
+                temporary_oof_path,
+                index=False,
+            )
+
+            temporary_oof_path.replace(oof_path)
+
+        except Exception:
+
+            if temporary_oof_path.exists():
+                temporary_oof_path.unlink()
+
+            raise
 
         mlflow.log_artifact(
             str(oof_path),
@@ -1070,21 +1114,38 @@ def train_final_model(
         )
 
         # -------------------------------------------------
-        # Log model
+        # MLFLOW MODEL LOGGING
         # -------------------------------------------------
 
         try:
 
             mlflow.lightgbm.log_model(
-                best_model,
+                final_model,
                 artifact_path="model",
             )
 
         except Exception:
 
             logger.exception(
-                "MLflow model logging failed. " "Local model was saved successfully."
+                "MLflow model logging failed. "
+                "The local model was saved successfully."
             )
+
+        # -------------------------------------------------
+        # TRAINING SUMMARY
+        # -------------------------------------------------
+
+        elapsed_seconds = time.time() - training_start
+
+        mlflow.log_metric(
+            "training_time_minutes",
+            elapsed_seconds / 60,
+        )
+
+        mlflow.log_metric(
+            "final_n_estimators",
+            recommended_estimators,
+        )
 
         run_id = run.info.run_id
 
@@ -1092,9 +1153,11 @@ def train_final_model(
     print("TUNED MODEL TRAINING COMPLETED")
     print("=" * 65)
 
-    print(f"Best fold: {best_fold_idx + 1}")
-
     print(f"OOF ROC-AUC: {oof_metrics['roc_auc']:.6f}")
+
+    print(f"Final estimators: {recommended_estimators}")
+
+    print("Final model trained on: " f"{len(X):,} observations")
 
     print(f"Model path: {model_path}")
 
@@ -1105,7 +1168,7 @@ def train_final_model(
         "model_path": str(model_path),
         "metadata_path": str(metadata_path),
         "oof_path": str(oof_path),
-        "best_fold": best_fold_idx + 1,
+        "final_n_estimators": recommended_estimators,
         "training_time_minutes": elapsed_seconds / 60,
     }
 
@@ -1125,7 +1188,7 @@ def main() -> None:
     ensure_directories()
 
     # -----------------------------------------------------
-    # Load dataset
+    # LOAD DATA
     # -----------------------------------------------------
 
     df = load_features(FEATURES_PATH)
@@ -1133,18 +1196,17 @@ def main() -> None:
     applicant_ids = None
 
     if ID_COLUMN in df.columns:
-
         applicant_ids = df[ID_COLUMN].to_numpy()
 
     X, y = prepare_data(df)
 
     # -----------------------------------------------------
-    # Run Optuna
+    # RUN OPTUNA
     # -----------------------------------------------------
 
     tuning_results = tune_lgbm(
-        X,
-        y,
+        X=X,
+        y=y,
         n_trials=15,
         n_folds=3,
         timeout_min=20,
@@ -1152,7 +1214,7 @@ def main() -> None:
     )
 
     # -----------------------------------------------------
-    # Save best parameters
+    # SAVE BEST PARAMETERS
     # -----------------------------------------------------
 
     tuning_results_path = REPORTS_DIR / "optuna_best_params.json"
@@ -1165,7 +1227,7 @@ def main() -> None:
     print(f"\nSaved tuning results: {tuning_results_path}")
 
     # -----------------------------------------------------
-    # Train final tuned model
+    # TRAIN FINAL MODEL
     # -----------------------------------------------------
 
     final_results = train_final_model(
@@ -1175,10 +1237,11 @@ def main() -> None:
         n_folds=5,
         seed=DEFAULT_SEED,
         applicant_ids=applicant_ids,
+        final_n_estimators=tuning_results["final_n_estimators"],
     )
 
     # -----------------------------------------------------
-    # Save final metrics
+    # SAVE FINAL METRICS
     # -----------------------------------------------------
 
     metrics_path = REPORTS_DIR / "tuned_model_metrics.json"
@@ -1189,7 +1252,26 @@ def main() -> None:
     )
 
     # -----------------------------------------------------
-    # Final summary
+    # SAVE BEST MODEL INFORMATION
+    # -----------------------------------------------------
+
+    best_model_info = {
+        "model_name": "LightGBM_Tuned",
+        "best_model_path": final_results["model_path"],
+        "metadata_path": final_results["metadata_path"],
+        "run_id": final_results["run_id"],
+        "roc_auc": final_results["oof_metrics"]["roc_auc"],
+        "ks": final_results["oof_metrics"]["ks"],
+        "average_precision": final_results["oof_metrics"]["average_precision"],
+    }
+
+    save_json(
+        best_model_info,
+        MODELS_DIR / "best_tuned_model_info.json",
+    )
+
+    # -----------------------------------------------------
+    # FINAL SUMMARY
     # -----------------------------------------------------
 
     print("\n" + "=" * 65)
@@ -1198,9 +1280,11 @@ def main() -> None:
 
     print(f"Best Optuna ROC-AUC: {tuning_results['best_auc']:.6f}")
 
-    print(f"Tuned model OOF ROC-AUC: " f"{final_results['oof_metrics']['roc_auc']:.6f}")
+    print("Final OOF ROC-AUC: " f"{final_results['oof_metrics']['roc_auc']:.6f}")
 
-    print(f"Best model: {final_results['model_path']}")
+    print(f"Final estimators: {final_results['final_n_estimators']}")
+
+    print(f"Final model: {final_results['model_path']}")
 
     print(f"Metadata: {final_results['metadata_path']}")
 

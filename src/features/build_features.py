@@ -20,7 +20,7 @@ import logging
 import time
 
 from pathlib import Path
-from typing import Optional, Any
+from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
@@ -56,11 +56,6 @@ from src.features.other_tables_features import (
 # LOGGING
 # ============================================================
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-)
-
 logger = logging.getLogger(__name__)
 
 console = Console()
@@ -75,6 +70,12 @@ ID_COLUMN = "SK_ID_CURR"
 TARGET_COLUMN = "TARGET"
 
 SUPPORTED_SPLITS = {"train", "test"}
+
+AUXILIARY_TABLES = (
+    "bureau",
+    "previous_applications",
+    "other_tables",
+)
 
 
 # ============================================================
@@ -98,6 +99,9 @@ class FeaturePipeline:
 
         self.config = config if config is not None else load_config()
 
+        if not isinstance(self.config, dict):
+            raise TypeError("Configuration must be a dictionary.")
+
         try:
             data_paths = self.config["paths"]["data"]
 
@@ -105,8 +109,10 @@ class FeaturePipeline:
 
             self.features_dir = Path(data_paths["features"])
 
-        except KeyError as exc:
-            raise KeyError(f"Missing required data path configuration: {exc}") from exc
+        except (KeyError, TypeError) as exc:
+            raise KeyError(
+                "Configuration must contain paths.data.raw " "and paths.data.features."
+            ) from exc
 
         self.reports_dir = Path(
             self.config["paths"].get(
@@ -145,7 +151,7 @@ class FeaturePipeline:
         logger.info("Reports directory: %s", self.reports_dir)
 
     # ========================================================
-    # VALIDATION HELPERS
+    # GENERAL VALIDATION
     # ========================================================
 
     @staticmethod
@@ -172,6 +178,45 @@ class FeaturePipeline:
 
         if df[ID_COLUMN].isna().any():
             raise ValueError(f"{name} contains missing applicant IDs.")
+
+    @staticmethod
+    def _normalize_ids(
+        df: pd.DataFrame,
+        name: str,
+    ) -> pd.DataFrame:
+        """
+        Normalize applicant IDs to int64.
+
+        This prevents merge failures caused by different
+        integer widths or numeric string representations.
+        """
+
+        df = df.copy()
+
+        numeric_ids = pd.to_numeric(
+            df[ID_COLUMN],
+            errors="coerce",
+        )
+
+        if numeric_ids.isna().any():
+            raise ValueError(f"{name} contains non-numeric applicant IDs.")
+
+        values = numeric_ids.to_numpy(dtype=np.float64)
+
+        if not np.isfinite(values).all():
+            raise ValueError(f"{name} contains infinite applicant IDs.")
+
+        if not np.equal(values, np.floor(values)).all():
+            raise ValueError(f"{name} contains non-integer applicant IDs.")
+
+        int64_info = np.iinfo(np.int64)
+
+        if (values < int64_info.min).any() or (values > int64_info.max).any():
+            raise ValueError(f"{name} contains applicant IDs outside int64 range.")
+
+        df[ID_COLUMN] = numeric_ids.astype("int64")
+
+        return df
 
     @staticmethod
     def _validate_unique_ids(
@@ -212,7 +257,6 @@ class FeaturePipeline:
         infinite_count = int(np.isinf(values).sum())
 
         if infinite_count:
-
             raise ValueError(
                 f"{name} contains {infinite_count:,} " "infinite numeric values."
             )
@@ -263,6 +307,11 @@ class FeaturePipeline:
             name,
         )
 
+        df = self._normalize_ids(
+            df,
+            name,
+        )
+
         self._validate_unique_ids(
             df,
             name,
@@ -299,7 +348,7 @@ class FeaturePipeline:
         try:
 
             # ------------------------------------------------
-            # Bureau
+            # 1. Bureau features
             # ------------------------------------------------
 
             console.print("\n[cyan]1. Building Bureau Features[/cyan]")
@@ -327,7 +376,7 @@ class FeaturePipeline:
             console.print(f"   Bureau features: {self._bureau_feat.shape}")
 
             # ------------------------------------------------
-            # Previous Applications
+            # 2. Previous application features
             # ------------------------------------------------
 
             console.print("\n[cyan]2. Building Previous Application Features[/cyan]")
@@ -344,14 +393,17 @@ class FeaturePipeline:
                 "Previous application features",
             )
 
-            console.print(f"   Previous application features: {self._prev_feat.shape}")
+            console.print(
+                f"   Previous application features: " f"{self._prev_feat.shape}"
+            )
 
             # ------------------------------------------------
-            # POS, Installments and Credit Card
+            # 3. POS, Installments and Credit Card
             # ------------------------------------------------
 
             console.print(
-                "\n[cyan]3. Building POS, Installments and Credit Card Features[/cyan]"
+                "\n[cyan]3. Building POS, Installments "
+                "and Credit Card Features[/cyan]"
             )
 
             pos_cash = load_supplementary(
@@ -380,14 +432,19 @@ class FeaturePipeline:
                 "Other auxiliary features",
             )
 
-            console.print(f"   Other auxiliary features: {self._other_feat.shape}")
+            console.print(f"   Other auxiliary features: " f"{self._other_feat.shape}")
+
+            # ------------------------------------------------
+            # Cache successfully generated features
+            # ------------------------------------------------
 
             self._shared_build_time = time.time() - start_time
 
             self._shared_features_built = True
 
             console.print(
-                "\n[bold green]Shared auxiliary features successfully built.[/bold green]"
+                "\n[bold green]Shared auxiliary features "
+                "successfully built.[/bold green]"
             )
 
             logger.info(
@@ -397,7 +454,7 @@ class FeaturePipeline:
 
         except Exception:
 
-            # Do not leave partially built caches.
+            # Clear partially generated caches.
             self._bureau_feat = None
 
             self._prev_feat = None
@@ -422,8 +479,8 @@ class FeaturePipeline:
 
         feature_tables = {
             "bureau": self._bureau_feat,
-            "previous": self._prev_feat,
-            "other": self._other_feat,
+            "previous_applications": self._prev_feat,
+            "other_tables": self._other_feat,
         }
 
         existing_columns = set(main_df.columns)
@@ -460,6 +517,8 @@ class FeaturePipeline:
 
         original_rows = len(main_df)
 
+        original_ids = main_df[ID_COLUMN].to_numpy(copy=True)
+
         self._check_feature_overlaps(main_df)
 
         feature_tables = [
@@ -484,10 +543,17 @@ class FeaturePipeline:
             )
 
             if len(main_df) != original_rows:
-
                 raise RuntimeError(
                     f"Row count changed after merging {table_name}. "
                     f"Expected {original_rows}, got {len(main_df)}."
+                )
+
+            if not np.array_equal(
+                main_df[ID_COLUMN].to_numpy(),
+                original_ids,
+            ):
+                raise RuntimeError(
+                    f"Applicant ordering changed after merging {table_name}."
                 )
 
             console.print(f"   Resulting shape: {main_df.shape}")
@@ -504,22 +570,11 @@ class FeaturePipeline:
     ) -> pd.DataFrame:
         """
         Build engineered features for train or test.
-
-        Parameters
-        ----------
-        split:
-            'train' or 'test'.
-
-        Returns
-        -------
-        pd.DataFrame
-            Fully engineered dataset.
         """
 
         split = str(split).strip().lower()
 
         if split not in SUPPORTED_SPLITS:
-
             raise ValueError(
                 f"Invalid split '{split}'. "
                 f"Supported values: {sorted(SUPPORTED_SPLITS)}"
@@ -557,12 +612,19 @@ class FeaturePipeline:
             f"{split} application data",
         )
 
+        df = self._normalize_ids(
+            df,
+            f"{split} application data",
+        )
+
         self._validate_unique_ids(
             df,
             f"{split} application data",
         )
 
         original_rows = len(df)
+
+        original_ids = df[ID_COLUMN].to_numpy(copy=True)
 
         console.print(f"   Original shape: {df.shape}")
 
@@ -582,16 +644,28 @@ class FeaturePipeline:
             f"{split} application features",
         )
 
+        df = self._normalize_ids(
+            df,
+            f"{split} application features",
+        )
+
         self._validate_unique_ids(
             df,
             f"{split} application features",
         )
 
         if len(df) != original_rows:
-
             raise RuntimeError(
                 "Application feature engineering changed "
                 "the number of applicant rows."
+            )
+
+        if not np.array_equal(
+            df[ID_COLUMN].to_numpy(),
+            original_ids,
+        ):
+            raise RuntimeError(
+                "Application feature engineering changed applicant ordering."
             )
 
         # ------------------------------------------------
@@ -625,7 +699,6 @@ class FeaturePipeline:
         )
 
         if len(df) != original_rows:
-
             raise RuntimeError(
                 "Final dataset row count differs from " "original application data."
             )
@@ -703,8 +776,12 @@ class FeaturePipeline:
         Ensure train and test have identical feature columns
         in identical order.
 
-        Also harmonizes categorical levels across both datasets.
+        Synchronizes categorical levels across both datasets.
         """
+
+        df_train = df_train.copy()
+
+        df_test = df_test.copy()
 
         train_features = [
             column for column in df_train.columns if column != TARGET_COLUMN
@@ -721,7 +798,6 @@ class FeaturePipeline:
         test_only = sorted(test_set - train_set)
 
         if train_only or test_only:
-
             raise ValueError(
                 "Train/test feature schema mismatch. "
                 f"Train-only: {train_only[:20]}; "
@@ -731,13 +807,22 @@ class FeaturePipeline:
         # Preserve training feature order.
         df_test = df_test.reindex(columns=train_features)
 
-        # Synchronize categorical levels.
+        # ------------------------------------------------
+        # Synchronize categorical levels
+        # ------------------------------------------------
+
         categorical_columns = [
             column
             for column in train_features
             if (
-                isinstance(df_train[column].dtype, pd.CategoricalDtype)
-                or isinstance(df_test[column].dtype, pd.CategoricalDtype)
+                isinstance(
+                    df_train[column].dtype,
+                    pd.CategoricalDtype,
+                )
+                or isinstance(
+                    df_test[column].dtype,
+                    pd.CategoricalDtype,
+                )
             )
         ]
 
@@ -749,7 +834,10 @@ class FeaturePipeline:
 
             categories = pd.Index(
                 pd.concat(
-                    [train_values, test_values],
+                    [
+                        train_values,
+                        test_values,
+                    ],
                     ignore_index=True,
                 )
                 .dropna()
@@ -766,7 +854,10 @@ class FeaturePipeline:
                 categories=categories,
             )
 
-        # Ensure categorical and numeric feature types match.
+        # ------------------------------------------------
+        # Validate data types
+        # ------------------------------------------------
+
         for column in train_features:
 
             train_dtype = df_train[column].dtype
@@ -774,7 +865,6 @@ class FeaturePipeline:
             test_dtype = df_test[column].dtype
 
             if train_dtype != test_dtype:
-
                 raise TypeError(
                     f"Train/test dtype mismatch for '{column}': "
                     f"train={train_dtype}, test={test_dtype}"
@@ -817,6 +907,12 @@ class FeaturePipeline:
                 temporary_path,
                 index=False,
                 compression="snappy",
+            )
+
+            # Confirm that the file can be read.
+            pd.read_parquet(
+                temporary_path,
+                columns=[ID_COLUMN],
             )
 
             temporary_path.replace(path)
@@ -864,7 +960,6 @@ class FeaturePipeline:
         test_features = df_test.columns.tolist()
 
         if train_features != test_features:
-
             raise ValueError("Train/test feature columns or ordering do not match.")
 
         categorical_columns = (
@@ -903,6 +998,11 @@ class FeaturePipeline:
                 for column in train_features
                 if df_train[column].isna().any()
             },
+            "test_missing_values": {
+                column: int(df_test[column].isna().sum())
+                for column in train_features
+                if df_test[column].isna().any()
+            },
             "train_test_schema_match": True,
             "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
@@ -922,6 +1022,7 @@ class FeaturePipeline:
                     feature_schema,
                     file,
                     indent=4,
+                    allow_nan=False,
                 )
 
             temporary_path.replace(schema_path)
@@ -950,11 +1051,12 @@ class FeaturePipeline:
         """
         Build train and test features.
 
-        Align schemas, validate, and then save both datasets.
+        Align schemas, validate, and save both datasets.
         """
 
         console.print(
-            "\n[bold yellow]STARTING COMPLETE FEATURE ENGINEERING PIPELINE[/bold yellow]"
+            "\n[bold yellow]STARTING COMPLETE FEATURE "
+            "ENGINEERING PIPELINE[/bold yellow]"
         )
 
         pipeline_start = time.time()
@@ -996,8 +1098,19 @@ class FeaturePipeline:
             "Final test features",
         )
 
+        self._validate_target(df_train)
+
         # ------------------------------------------------
-        # Save datasets only after both builds succeed
+        # Generate schema metadata
+        # ------------------------------------------------
+
+        schema = self._save_feature_schema(
+            df_train,
+            df_test,
+        )
+
+        # ------------------------------------------------
+        # Save datasets
         # ------------------------------------------------
 
         train_path = self.features_dir / "train_features.parquet"
@@ -1023,15 +1136,6 @@ class FeaturePipeline:
         console.print(f"\n[green]Training data saved: {train_path}[/green]")
 
         console.print(f"[green]Test data saved: {test_path}[/green]")
-
-        # ------------------------------------------------
-        # Generate schema metadata
-        # ------------------------------------------------
-
-        schema = self._save_feature_schema(
-            df_train,
-            df_test,
-        )
 
         # ------------------------------------------------
         # Summary
@@ -1114,4 +1218,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-    

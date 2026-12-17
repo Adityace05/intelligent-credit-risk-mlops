@@ -102,12 +102,15 @@ MISSING_CATEGORY = "__MISSING__"
 def ensure_directories() -> None:
     """Create required output directories."""
 
-    for directory in [
+    directories = [
         MODELS_DIR,
         REPORTS_DIR,
         OOF_DIR,
         MLFLOW_TRACKING_DIR,
-    ]:
+    ]
+
+    for directory in directories:
+
         directory.mkdir(
             parents=True,
             exist_ok=True,
@@ -133,9 +136,11 @@ def make_json_serializable(
         return [make_json_serializable(item) for item in value]
 
     if isinstance(value, np.ndarray):
+
         return value.tolist()
 
     if isinstance(value, np.integer):
+
         return int(value)
 
     if isinstance(value, np.floating):
@@ -146,6 +151,7 @@ def make_json_serializable(
         return float(value)
 
     if isinstance(value, np.bool_):
+
         return bool(value)
 
     if isinstance(value, float):
@@ -156,9 +162,11 @@ def make_json_serializable(
         return value
 
     if isinstance(value, Path):
+
         return str(value)
 
     if value is pd.NA:
+
         return None
 
     return value
@@ -179,20 +187,28 @@ def save_json(
 
     temporary_path = path.with_suffix(path.suffix + ".tmp")
 
-    with open(
-        temporary_path,
-        "w",
-        encoding="utf-8",
-    ) as file:
+    try:
 
-        json.dump(
-            make_json_serializable(data),
-            file,
-            indent=4,
-            allow_nan=False,
-        )
+        with temporary_path.open(
+            "w",
+            encoding="utf-8",
+        ) as file:
 
-    temporary_path.replace(path)
+            json.dump(
+                make_json_serializable(data),
+                file,
+                indent=4,
+                allow_nan=False,
+            )
+
+        temporary_path.replace(path)
+
+    except Exception:
+
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+        raise
 
 
 # =========================================================
@@ -371,8 +387,7 @@ def normalize_categorical_features(
 
     A consistent category vocabulary is maintained.
 
-    The missing category token is always included so that
-    unseen categories can safely be mapped to it.
+    Missing and unseen values are mapped to MISSING_CATEGORY.
     """
 
     X = X.copy()
@@ -564,9 +579,7 @@ def prepare_data(
         target_col,
     )
 
-    drop_columns = [
-        target_col,
-    ]
+    drop_columns = [target_col]
 
     if ID_COLUMN in df.columns:
 
@@ -582,10 +595,6 @@ def prepare_data(
     if X.empty:
 
         raise ValueError("No features available for training.")
-
-    if X.columns.duplicated().any():
-
-        raise ValueError("Duplicate feature names detected.")
 
     X, _ = normalize_categorical_features(X)
 
@@ -638,8 +647,30 @@ def get_lgbm_params() -> dict[str, Any]:
     }
 
 
-def get_xgb_params() -> dict[str, Any]:
-    """XGBoost configuration."""
+def get_xgb_params(
+    y: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """
+    XGBoost configuration.
+
+    scale_pos_weight is calculated from the training
+    fold's class distribution when y is provided.
+    """
+
+    scale_pos_weight = 3.0
+
+    if y is not None:
+
+        class_counts = np.bincount(
+            np.asarray(y, dtype=np.int32),
+            minlength=2,
+        )
+
+        if class_counts[1] == 0:
+
+            raise ValueError("XGBoost training data contains no positive samples.")
+
+        scale_pos_weight = class_counts[0] / class_counts[1]
 
     return {
         "objective": "binary:logistic",
@@ -654,7 +685,7 @@ def get_xgb_params() -> dict[str, Any]:
         "n_estimators": 1000,
         "random_state": DEFAULT_SEED,
         "n_jobs": -1,
-        "scale_pos_weight": 3,
+        "scale_pos_weight": scale_pos_weight,
         "tree_method": "hist",
         "enable_categorical": True,
         "early_stopping_rounds": 50,
@@ -719,7 +750,7 @@ def train_xgb(
 ):
     """Train XGBoost with native categorical support."""
 
-    model = xgb.XGBClassifier(**get_xgb_params())
+    model = xgb.XGBClassifier(**get_xgb_params(y_train))
 
     model.fit(
         X_train,
@@ -787,13 +818,6 @@ MODEL_TRAINERS = {
     "LightGBM": train_lgbm,
     "XGBoost": train_xgb,
     "CatBoost": train_catboost,
-}
-
-
-MODEL_PARAMETERS = {
-    "LightGBM": get_lgbm_params,
-    "XGBoost": get_xgb_params,
-    "CatBoost": get_catboost_params,
 }
 
 
@@ -920,6 +944,10 @@ def validate_training_inputs(
 
         raise ValueError(f"Unsupported model: {model_name}")
 
+    if not isinstance(X, pd.DataFrame):
+
+        raise TypeError("X must be a pandas DataFrame.")
+
     y = np.asarray(y)
 
     if y.ndim != 1:
@@ -977,6 +1005,93 @@ def validate_training_inputs(
 
 
 # =========================================================
+# MODEL ARTIFACT PERSISTENCE
+# =========================================================
+
+
+def save_model_artifact(
+    model,
+    path: Path,
+) -> None:
+    """Save model using an atomic temporary file."""
+
+    path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    temporary_path = path.with_name(f"{path.stem}.tmp{path.suffix}")
+
+    try:
+
+        joblib.dump(
+            model,
+            temporary_path,
+            compress=3,
+        )
+
+        temporary_path.replace(path)
+
+    except Exception:
+
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+        raise
+
+
+def save_oof_predictions(
+    y: np.ndarray,
+    predictions: np.ndarray,
+    applicant_ids: np.ndarray | None,
+    path: Path,
+) -> None:
+    """Save out-of-fold predictions to Parquet."""
+
+    if len(y) != len(predictions):
+
+        raise ValueError("OOF target and prediction lengths do not match.")
+
+    data = {
+        "y_true": y,
+        "y_pred": predictions,
+    }
+
+    oof_data = pd.DataFrame(data)
+
+    if applicant_ids is not None:
+
+        oof_data.insert(
+            0,
+            ID_COLUMN,
+            applicant_ids,
+        )
+
+    path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    temporary_path = path.with_name(f"{path.stem}.tmp{path.suffix}")
+
+    try:
+
+        oof_data.to_parquet(
+            temporary_path,
+            index=False,
+        )
+
+        temporary_path.replace(path)
+
+    except Exception:
+
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+        raise
+
+
+# =========================================================
 # CROSS-VALIDATION TRAINING
 # =========================================================
 
@@ -1009,6 +1124,11 @@ def train_model_cv(
         n_folds=n_folds,
     )
 
+    # Normalize categorical features consistently.
+    X, categories = normalize_categorical_features(X)
+
+    validate_features(X)
+
     ensure_directories()
 
     logger.info(
@@ -1040,26 +1160,13 @@ def train_model_cv(
 
     fold_models = []
 
-    params = MODEL_PARAMETERS[model_name]()
-
     training_start = time.time()
 
     with mlflow.start_run(run_name=model_name) as run:
 
         # -------------------------------------------------
-        # Log parameters
+        # LOG PARAMETERS
         # -------------------------------------------------
-
-        mlflow.log_params(
-            {
-                key: value
-                for key, value in params.items()
-                if isinstance(
-                    value,
-                    (str, int, float, bool),
-                )
-            }
-        )
 
         mlflow.log_params(
             {
@@ -1073,7 +1180,7 @@ def train_model_cv(
         )
 
         # -------------------------------------------------
-        # Cross-validation
+        # CROSS-VALIDATION
         # -------------------------------------------------
 
         for fold, (train_idx, val_idx) in enumerate(
@@ -1113,6 +1220,10 @@ def train_model_cv(
 
                 raise RuntimeError(f"Fold {fold} prediction length mismatch.")
 
+            if prediction_assigned[val_idx].any():
+
+                raise RuntimeError(f"Duplicate OOF assignment in fold {fold}.")
+
             oof_predictions[val_idx] = val_predictions
 
             prediction_assigned[val_idx] = True
@@ -1145,7 +1256,7 @@ def train_model_cv(
             )
 
         # -------------------------------------------------
-        # Validate OOF predictions
+        # VALIDATE OOF PREDICTIONS
         # -------------------------------------------------
 
         if not prediction_assigned.all():
@@ -1156,8 +1267,12 @@ def train_model_cv(
 
             raise RuntimeError("OOF predictions contain invalid values.")
 
+        if np.any((oof_predictions < 0) | (oof_predictions > 1)):
+
+            raise RuntimeError("OOF predictions contain probabilities outside [0, 1].")
+
         # -------------------------------------------------
-        # Overall OOF evaluation
+        # OVERALL OOF EVALUATION
         # -------------------------------------------------
 
         oof_metrics = evaluate_model(
@@ -1185,34 +1300,17 @@ def train_model_cv(
         )
 
         # -------------------------------------------------
-        # Save OOF predictions
+        # SAVE OOF PREDICTIONS
         # -------------------------------------------------
-
-        oof_data = pd.DataFrame(
-            {
-                "y_true": y,
-                "y_pred": oof_predictions,
-            }
-        )
-
-        if applicant_ids is not None:
-
-            oof_data.insert(
-                0,
-                ID_COLUMN,
-                applicant_ids,
-            )
 
         oof_path = OOF_DIR / f"{model_name.lower()}_oof.parquet"
 
-        temporary_oof_path = oof_path.with_suffix(".tmp.parquet")
-
-        oof_data.to_parquet(
-            temporary_oof_path,
-            index=False,
+        save_oof_predictions(
+            y=y,
+            predictions=oof_predictions,
+            applicant_ids=applicant_ids,
+            path=oof_path,
         )
-
-        temporary_oof_path.replace(oof_path)
 
         mlflow.log_artifact(
             str(oof_path),
@@ -1220,7 +1318,7 @@ def train_model_cv(
         )
 
         # -------------------------------------------------
-        # Select best fold model
+        # SELECT BEST FOLD MODEL
         # -------------------------------------------------
 
         fold_auc_scores = [metrics.get("roc_auc") for metrics in fold_metrics]
@@ -1236,20 +1334,15 @@ def train_model_cv(
         best_fold_auc = float(fold_auc_scores[best_fold_idx])
 
         # -------------------------------------------------
-        # Save model
+        # SAVE MODEL
         # -------------------------------------------------
 
         model_path = MODELS_DIR / f"{model_name.lower()}_model.pkl"
 
-        temporary_model_path = model_path.with_suffix(".tmp")
-
-        joblib.dump(
+        save_model_artifact(
             best_model,
-            temporary_model_path,
-            compress=3,
+            model_path,
         )
-
-        temporary_model_path.replace(model_path)
 
         logger.info(
             "Saved model: %s",
@@ -1257,10 +1350,8 @@ def train_model_cv(
         )
 
         # -------------------------------------------------
-        # Save metadata
+        # SAVE FEATURE METADATA
         # -------------------------------------------------
-
-        _, categories = normalize_categorical_features(X)
 
         feature_metadata = build_feature_metadata(
             X=X,
@@ -1286,7 +1377,7 @@ def train_model_cv(
         )
 
         # -------------------------------------------------
-        # MLflow model logging
+        # MLFLOW MODEL LOGGING
         # -------------------------------------------------
 
         try:
@@ -1310,10 +1401,6 @@ def train_model_cv(
             logger.exception(
                 "MLflow model logging failed. " "The local model has still been saved."
             )
-
-        # -------------------------------------------------
-        # Run information
-        # -------------------------------------------------
 
         run_id = run.info.run_id
 
@@ -1360,8 +1447,10 @@ def compare_trained_models(
     valid_results = [
         result
         for result in results
-        if result["oof_metrics"].get("roc_auc") is not None
-        and np.isfinite(result["oof_metrics"]["roc_auc"])
+        if (
+            result["oof_metrics"].get("roc_auc") is not None
+            and np.isfinite(result["oof_metrics"]["roc_auc"])
+        )
     ]
 
     if not valid_results:
@@ -1450,10 +1539,16 @@ def main() -> None:
     """Execute the complete multi-model training pipeline."""
 
     print("\n" + "=" * 75)
+
     print("CREDIT RISK - MULTI-MODEL TRAINING PIPELINE")
+
     print("=" * 75)
 
     ensure_directories()
+
+    # -----------------------------------------------------
+    # LOAD DATA
+    # -----------------------------------------------------
 
     df = load_features()
 
@@ -1462,6 +1557,10 @@ def main() -> None:
     if ID_COLUMN in df.columns:
 
         applicant_ids = df[ID_COLUMN].to_numpy()
+
+    # -----------------------------------------------------
+    # PREPARE DATA
+    # -----------------------------------------------------
 
     X, y = prepare_data(df)
 
@@ -1472,6 +1571,10 @@ def main() -> None:
     ]
 
     results = []
+
+    # -----------------------------------------------------
+    # TRAIN MODELS
+    # -----------------------------------------------------
 
     for model_name in models_to_train:
 
@@ -1491,8 +1594,14 @@ def main() -> None:
 
         results.append(result)
 
+    # -----------------------------------------------------
+    # COMPARE MODELS
+    # -----------------------------------------------------
+
     print("\n" + "=" * 75)
+
     print("FINAL MODEL COMPARISON")
+
     print("=" * 75)
 
     best_model = compare_trained_models(results)
@@ -1508,13 +1617,19 @@ def main() -> None:
 
     print("OOF KS: " f"{best_model['oof_metrics']['ks']:.6f}")
 
+    # -----------------------------------------------------
+    # SAVE REPORTS
+    # -----------------------------------------------------
+
     save_model_comparison(
         results,
         best_model,
     )
 
     print("\n" + "=" * 75)
+
     print("TRAINING PIPELINE COMPLETED")
+
     print("=" * 75)
 
     print(f"Best model: {best_model['model_name']}")

@@ -5,8 +5,10 @@ Provides:
     - Input validation
     - Classification metrics
     - ROC-AUC and Average Precision
+    - Gini coefficient
     - KS statistic
     - Lift at K
+    - Recall at K
     - Confusion matrix
     - Probability calibration metrics
     - Metric reporting
@@ -62,34 +64,51 @@ def _validate_inputs(
     ).reshape(-1)
 
     if len(y_true) == 0:
-
         raise ValueError("Evaluation data cannot be empty.")
 
     if len(y_true) != len(y_pred_proba):
-
         raise ValueError(
             "y_true and y_pred_proba must contain " "the same number of samples."
         )
 
-    if not np.isin(
-        y_true,
-        [0, 1],
-    ).all():
+    if pd_is_missing(y_true).any():
+        raise ValueError("y_true contains missing values.")
 
+    if not np.isin(y_true, [0, 1]).all():
         raise ValueError("y_true must contain only binary labels: 0 and 1.")
 
     if not np.all(np.isfinite(y_pred_proba)):
-
         raise ValueError("Predicted probabilities contain NaN or infinite values.")
 
     if np.any((y_pred_proba < 0) | (y_pred_proba > 1)):
-
         raise ValueError("Predicted probabilities must be between 0 and 1.")
 
     return (
         y_true.astype(np.int32),
         y_pred_proba,
     )
+
+
+def pd_is_missing(values: np.ndarray) -> np.ndarray:
+    """Check missing values without requiring pandas."""
+
+    try:
+        return np.asarray(
+            [value is None for value in values],
+            dtype=bool,
+        ) | np.asarray(
+            [
+                isinstance(value, (float, np.floating)) and np.isnan(value)
+                for value in values
+            ],
+            dtype=bool,
+        )
+
+    except (TypeError, ValueError):
+        return np.zeros(
+            len(values),
+            dtype=bool,
+        )
 
 
 def _validate_threshold(
@@ -100,14 +119,25 @@ def _validate_threshold(
     threshold = float(threshold)
 
     if not np.isfinite(threshold):
-
         raise ValueError("Threshold must be a finite number.")
 
     if not 0 < threshold < 1:
-
         raise ValueError("Threshold must be strictly between 0 and 1.")
 
     return threshold
+
+
+def _validate_fraction(
+    k: float,
+) -> float:
+    """Validate a top-K fraction."""
+
+    k = float(k)
+
+    if not np.isfinite(k) or not 0 < k <= 1:
+        raise ValueError("k must be greater than 0 and at most 1.")
+
+    return k
 
 
 # =========================================================
@@ -129,9 +159,8 @@ def ks_statistic(
         KS value between 0 and 1.
         None when only one target class exists.
 
-    Note:
-        Equal prediction scores are evaluated together.
-        This avoids artificially inflating KS due to tied scores.
+    Equal prediction scores are evaluated together to avoid
+    artificially inflating KS due to tied scores.
     """
 
     y_true, y_pred_proba = _validate_inputs(
@@ -144,12 +173,9 @@ def ks_statistic(
     negatives = np.sum(y_true == 0)
 
     if positives == 0 or negatives == 0:
-
         logger.warning("KS cannot be calculated because only one target class exists.")
-
         return None
 
-    # Sort predictions in descending order.
     order = np.argsort(
         -y_pred_proba,
         kind="mergesort",
@@ -163,7 +189,6 @@ def ks_statistic(
 
     cumulative_negatives = np.cumsum(sorted_labels == 0) / negatives
 
-    # Evaluate only at the end of each group of tied scores.
     group_end = np.r_[
         sorted_scores[:-1] != sorted_scores[1:],
         True,
@@ -192,14 +217,6 @@ def lift_at_k(
     Example:
         Lift@10% = 3.5 means that the highest-risk 10% of
         applicants have 3.5 times the overall default rate.
-
-    Args:
-        y_true: Actual binary labels.
-        y_pred_proba: Predicted probabilities.
-        k: Fraction of observations to evaluate.
-
-    Returns:
-        Lift value or None if no positive observations exist.
     """
 
     y_true, y_pred_proba = _validate_inputs(
@@ -207,20 +224,14 @@ def lift_at_k(
         y_pred_proba,
     )
 
-    k = float(k)
-
-    if not np.isfinite(k) or not 0 < k <= 1:
-
-        raise ValueError("k must be greater than 0 and at most 1.")
+    k = _validate_fraction(k)
 
     overall_positive_rate = float(np.mean(y_true == 1))
 
     if overall_positive_rate == 0:
-
         logger.warning(
             "Lift cannot be calculated because there are no positive observations."
         )
-
         return None
 
     n_samples = len(y_true)
@@ -235,13 +246,94 @@ def lift_at_k(
         kind="mergesort",
     )
 
-    top_k_indices = sorted_indices[:top_k_count]
-
-    top_k_labels = y_true[top_k_indices]
+    top_k_labels = y_true[sorted_indices[:top_k_count]]
 
     top_k_positive_rate = float(np.mean(top_k_labels == 1))
 
     return float(top_k_positive_rate / overall_positive_rate)
+
+
+# =========================================================
+# RECALL AT K
+# =========================================================
+
+
+def recall_at_k(
+    y_true: Any,
+    y_pred_proba: Any,
+    k: float = 0.10,
+) -> float | None:
+    """
+    Calculate the proportion of all actual defaulters
+    captured within the top K% highest-risk applicants.
+
+    Example:
+        Recall@10% = 0.40 means the highest-risk 10%
+        contains 40% of all actual defaulters.
+    """
+
+    y_true, y_pred_proba = _validate_inputs(
+        y_true,
+        y_pred_proba,
+    )
+
+    k = _validate_fraction(k)
+
+    total_positives = int(np.sum(y_true == 1))
+
+    if total_positives == 0:
+        return None
+
+    top_k_count = max(
+        1,
+        int(np.ceil(len(y_true) * k)),
+    )
+
+    sorted_indices = np.argsort(
+        -y_pred_proba,
+        kind="mergesort",
+    )
+
+    top_k_labels = y_true[sorted_indices[:top_k_count]]
+
+    captured_positives = int(np.sum(top_k_labels == 1))
+
+    return float(captured_positives / total_positives)
+
+
+# =========================================================
+# GINI COEFFICIENT
+# =========================================================
+
+
+def gini_coefficient(
+    y_true: Any,
+    y_pred_proba: Any,
+) -> float | None:
+    """
+    Calculate the Gini coefficient.
+
+    Gini = 2 * ROC-AUC - 1
+
+    Range:
+        0 = Random ranking.
+        1 = Perfect ranking.
+    """
+
+    y_true, y_pred_proba = _validate_inputs(
+        y_true,
+        y_pred_proba,
+    )
+
+    if len(np.unique(y_true)) < 2:
+        return None
+
+    auc = roc_auc_score(
+        y_true,
+        y_pred_proba,
+    )
+
+    return float(2 * auc - 1)
 
 
 # =========================================================
@@ -258,21 +350,29 @@ def evaluate_model(
     Evaluate a binary classification model.
 
     Metrics:
-        - Accuracy
-        - Precision
-        - Recall
-        - F1
-        - Specificity
-        - ROC-AUC
-        - Average Precision
-        - KS
-        - Lift@10%
-        - Lift@20%
-        - Brier score
-        - Log loss
+        Classification:
+            - Accuracy
+            - Balanced Accuracy
+            - Precision
+            - Recall
+            - F1
+            - Specificity
 
-    Returns:
-        Dictionary containing evaluation metrics.
+        Ranking:
+            - ROC-AUC
+            - Gini
+            - Average Precision
+            - KS
+
+        Business:
+            - Lift@10%
+            - Lift@20%
+            - Recall@10%
+            - Recall@20%
+
+        Calibration:
+            - Brier Score
+            - Log Loss
     """
 
     y_true, y_pred_proba = _validate_inputs(
@@ -285,7 +385,7 @@ def evaluate_model(
     y_pred = (y_pred_proba >= threshold).astype(np.int32)
 
     # -----------------------------------------------------
-    # Confusion matrix
+    # CONFUSION MATRIX
     # -----------------------------------------------------
 
     cm = confusion_matrix(
@@ -297,7 +397,7 @@ def evaluate_model(
     tn, fp, fn, tp = cm.ravel()
 
     # -----------------------------------------------------
-    # Classification metrics
+    # CLASSIFICATION METRICS
     # -----------------------------------------------------
 
     accuracy = accuracy_score(
@@ -328,10 +428,6 @@ def evaluate_model(
         y_pred,
     )
 
-    # -----------------------------------------------------
-    # Additional classification metrics
-    # -----------------------------------------------------
-
     specificity = tn / (tn + fp) if (tn + fp) > 0 else 0.0
 
     negative_predictive_value = tn / (tn + fn) if (tn + fn) > 0 else 0.0
@@ -341,12 +437,10 @@ def evaluate_model(
     false_negative_rate = fn / (fn + tp) if (fn + tp) > 0 else 0.0
 
     # -----------------------------------------------------
-    # Ranking metrics
+    # RANKING METRICS
     # -----------------------------------------------------
 
-    unique_classes = np.unique(y_true)
-
-    if len(unique_classes) == 2:
+    if len(np.unique(y_true)) == 2:
 
         roc_auc = roc_auc_score(
             y_true,
@@ -363,11 +457,17 @@ def evaluate_model(
             y_pred_proba,
         )
 
+        gini = gini_coefficient(
+            y_true,
+            y_pred_proba,
+        )
+
     else:
 
         logger.warning(
-            "ROC-AUC, Average Precision and KS are unavailable "
-            "because evaluation data contains only one target class."
+            "ROC-AUC, Average Precision, KS and Gini "
+            "are unavailable because evaluation data "
+            "contains only one target class."
         )
 
         roc_auc = None
@@ -376,8 +476,10 @@ def evaluate_model(
 
         ks = None
 
+        gini = None
+
     # -----------------------------------------------------
-    # Business metrics
+    # BUSINESS METRICS
     # -----------------------------------------------------
 
     lift_10 = lift_at_k(
@@ -392,8 +494,20 @@ def evaluate_model(
         k=0.20,
     )
 
+    recall_10 = recall_at_k(
+        y_true,
+        y_pred_proba,
+        k=0.10,
+    )
+
+    recall_20 = recall_at_k(
+        y_true,
+        y_pred_proba,
+        k=0.20,
+    )
+
     # -----------------------------------------------------
-    # Probability calibration
+    # CALIBRATION METRICS
     # -----------------------------------------------------
 
     brier_score = brier_score_loss(
@@ -408,7 +522,7 @@ def evaluate_model(
     )
 
     # -----------------------------------------------------
-    # Final metrics
+    # FINAL METRICS
     # -----------------------------------------------------
 
     metrics = {
@@ -431,9 +545,12 @@ def evaluate_model(
             float(average_precision) if average_precision is not None else None
         ),
         "ks": (float(ks) if ks is not None else None),
+        "gini": (float(gini) if gini is not None else None),
         # Business
         "lift_at_10": (float(lift_10) if lift_10 is not None else None),
         "lift_at_20": (float(lift_20) if lift_20 is not None else None),
+        "recall_at_10": (float(recall_10) if recall_10 is not None else None),
+        "recall_at_20": (float(recall_20) if recall_20 is not None else None),
         # Calibration
         "brier_score": float(brier_score),
         "log_loss": float(probability_log_loss),
@@ -452,7 +569,7 @@ def evaluate_model(
     }
 
     # -----------------------------------------------------
-    # Backward-compatible metric aliases
+    # BACKWARD-COMPATIBLE METRIC ALIASES
     # -----------------------------------------------------
 
     metrics.update(
@@ -481,11 +598,11 @@ def print_metrics(
 
         raise TypeError("metrics must be a dictionary.")
 
-    print("\n" + "=" * 70)
+    print("\n" + "=" * 75)
 
     print(f"{model_name.upper()} - MODEL EVALUATION")
 
-    print("=" * 70)
+    print("=" * 75)
 
     sections = {
         "CLASSIFICATION METRICS": [
@@ -501,10 +618,13 @@ def print_metrics(
             "roc_auc",
             "average_precision",
             "ks",
+            "gini",
         ],
         "BUSINESS METRICS": [
             "lift_at_10",
             "lift_at_20",
+            "recall_at_10",
+            "recall_at_20",
         ],
         "PROBABILITY METRICS": [
             "brier_score",
@@ -522,7 +642,7 @@ def print_metrics(
 
         print(f"\n{section_name}")
 
-        print("-" * 70)
+        print("-" * 75)
 
         for metric_name in metric_names:
 
@@ -552,7 +672,7 @@ def print_metrics(
 
     print("\nOTHER INFORMATION")
 
-    print("-" * 70)
+    print("-" * 75)
 
     print(f"{'Threshold':<35}: " f"{metrics.get('threshold', 'N/A')}")
 
@@ -562,7 +682,7 @@ def print_metrics(
 
     print(f"{'Negative Samples':<35}: " f"{metrics.get('negative_samples', 'N/A')}")
 
-    print("\n" + "=" * 70)
+    print("\n" + "=" * 75)
 
 
 # =========================================================
@@ -604,12 +724,15 @@ def compare_metrics(
         metrics_to_compare = [
             "roc_auc",
             "average_precision",
+            "gini",
             "f1",
             "precision",
             "recall",
             "ks",
             "lift_at_10",
             "lift_at_20",
+            "recall_at_10",
+            "recall_at_20",
             "brier_score",
         ]
 
