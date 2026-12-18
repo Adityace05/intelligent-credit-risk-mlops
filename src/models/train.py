@@ -709,7 +709,7 @@ def get_xgb_params(
 
             raise ValueError("XGBoost training data contains no positive samples.")
 
-        scale_pos_weight = class_counts[0] / class_counts[1]
+        scale_pos_weight = float(class_counts[0] / class_counts[1])
 
     return {
         "objective": "binary:logistic",

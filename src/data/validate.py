@@ -246,7 +246,7 @@ class DataValidator:
         invalid_values = [
             self._to_python(value)
             for value in unique_values
-            if value not in self.target_classes
+            if isinstance(value, (bool, np.bool_)) or value not in self.target_classes
         ]
 
         if invalid_values:
@@ -409,7 +409,9 @@ class DataValidator:
             include=["object", "category", "string"]
         ).columns.tolist()
 
-        boolean_columns = self.df.select_dtypes(include=["bool"]).columns.tolist()
+        boolean_columns = self.df.select_dtypes(
+            include=["bool", "boolean"]
+        ).columns.tolist()
 
         numeric_columns = [
             column for column in numeric_columns if column not in boolean_columns

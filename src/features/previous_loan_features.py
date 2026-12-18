@@ -251,13 +251,13 @@ def _create_application_features(
     # 3. Contract status indicators
     # -----------------------------------------------------
 
-    prev["STATUS_APPROVED"] = (status == "approved").astype("int8")
+    prev["STATUS_APPROVED"] = (status == "approved").fillna(False).astype("int8")
 
-    prev["STATUS_REFUSED"] = (status == "refused").astype("int8")
+    prev["STATUS_REFUSED"] = (status == "refused").fillna(False).astype("int8")
 
-    prev["STATUS_CANCELED"] = (status == "canceled").astype("int8")
+    prev["STATUS_CANCELED"] = (status == "canceled").fillna(False).astype("int8")
 
-    prev["STATUS_UNUSED"] = (status == "unused offer").astype("int8")
+    prev["STATUS_UNUSED"] = (status == "unused offer").fillna(False).astype("int8")
 
     known_statuses = [
         "approved",
@@ -266,35 +266,43 @@ def _create_application_features(
         "unused offer",
     ]
 
-    prev["STATUS_OTHER"] = (status.notna() & ~status.isin(known_statuses)).astype(
-        "int8"
+    prev["STATUS_OTHER"] = (
+        (status.notna() & ~status.isin(known_statuses)).fillna(False).astype("int8")
     )
 
     # -----------------------------------------------------
     # 4. Contract type indicators
     # -----------------------------------------------------
 
-    prev["IS_CONSUMER_LOANS"] = (contract_type == "consumer loans").astype("int8")
+    prev["IS_CONSUMER_LOANS"] = (
+        (contract_type == "consumer loans").fillna(False).astype("int8")
+    )
 
-    prev["IS_CASH_LOANS"] = (contract_type == "cash loans").astype("int8")
+    prev["IS_CASH_LOANS"] = (
+        (contract_type == "cash loans").fillna(False).astype("int8")
+    )
 
-    prev["IS_REVOLVING_LOANS"] = (contract_type == "revolving loans").astype("int8")
+    prev["IS_REVOLVING_LOANS"] = (
+        (contract_type == "revolving loans").fillna(False).astype("int8")
+    )
 
     # -----------------------------------------------------
     # 5. Payment and rejection indicators
     # -----------------------------------------------------
 
     prev["IS_REFUSED_REASON"] = (
-        reject_reason.notna() & reject_reason.ne("XAP")
-    ).astype("int8")
+        (reject_reason.notna() & reject_reason.ne("XAP")).fillna(False).astype("int8")
+    )
 
-    prev["IS_PAYMENT_OK"] = (payment_type == "cash through the bank").astype("int8")
+    prev["IS_PAYMENT_OK"] = (
+        (payment_type == "cash through the bank").fillna(False).astype("int8")
+    )
 
     # -----------------------------------------------------
     # 6. Approved application financial features
     # -----------------------------------------------------
 
-    approved_mask = status.eq("approved")
+    approved_mask = status.eq("approved").fillna(False)
 
     prev["APPROVED_CREDIT_AMOUNT"] = prev["AMT_CREDIT"].where(approved_mask)
 

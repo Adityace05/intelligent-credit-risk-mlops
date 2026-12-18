@@ -234,11 +234,11 @@ def create_pos_cash_features(
 
     status = _normalize_status(pos["NAME_CONTRACT_STATUS"])
 
-    pos["IS_COMPLETED"] = (status == "completed").astype("int8")
+    pos["IS_COMPLETED"] = (status == "completed").fillna(False).astype("int8")
 
-    pos["IS_ACTIVE"] = (status == "active").astype("int8")
+    pos["IS_ACTIVE"] = (status == "active").fillna(False).astype("int8")
 
-    pos["IS_SIGNED"] = (status == "signed").astype("int8")
+    pos["IS_SIGNED"] = (status == "signed").fillna(False).astype("int8")
 
     # -----------------------------------------------------
     # Delinquency indicators
@@ -551,7 +551,7 @@ def create_credit_card_features(
 
     status = _normalize_status(cc["NAME_CONTRACT_STATUS"])
 
-    cc["IS_ACTIVE"] = (status == "active").astype("int8")
+    cc["IS_ACTIVE"] = (status == "active").fillna(False).astype("int8")
 
     # -----------------------------------------------------
     # Delinquency indicators

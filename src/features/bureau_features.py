@@ -271,10 +271,10 @@ def create_bureau_balance_features(
 
     bb["BB_IS_SEVERE_DPD"] = (bb["STATUS_NUM"] >= 3).fillna(False).astype("int8")
 
-    bb["BB_IS_CLOSED"] = (bb["STATUS"] == "C").astype("int8")
+    bb["BB_IS_CLOSED"] = (bb["STATUS"] == "C").fillna(False).astype("int8")
 
     bb["BB_IS_UNKNOWN"] = (
-        ~bb["STATUS"].isin(["0", "1", "2", "3", "4", "5", "C"])
+        ~bb["STATUS"].isin(["0", "1", "2", "3", "4", "5", "C"]).fillna(False)
     ).astype("int8")
 
     # -----------------------------------------------------
@@ -505,19 +505,21 @@ def create_bureau_features(
         bureau["CREDIT_ACTIVE"].astype("string").str.strip().str.title()
     )
 
-    bureau["CREDIT_ACTIVE_IS_ACTIVE"] = (bureau["CREDIT_ACTIVE"] == "Active").astype(
-        "int8"
+    bureau["CREDIT_ACTIVE_IS_ACTIVE"] = (
+        (bureau["CREDIT_ACTIVE"] == "Active").fillna(False).astype("int8")
     )
 
-    bureau["CREDIT_ACTIVE_IS_CLOSED"] = (bureau["CREDIT_ACTIVE"] == "Closed").astype(
-        "int8"
+    bureau["CREDIT_ACTIVE_IS_CLOSED"] = (
+        (bureau["CREDIT_ACTIVE"] == "Closed").fillna(False).astype("int8")
     )
 
-    bureau["CREDIT_ACTIVE_IS_SOLD"] = (bureau["CREDIT_ACTIVE"] == "Sold").astype("int8")
+    bureau["CREDIT_ACTIVE_IS_SOLD"] = (
+        (bureau["CREDIT_ACTIVE"] == "Sold").fillna(False).astype("int8")
+    )
 
     bureau["CREDIT_ACTIVE_IS_BAD_DEBT"] = (
-        bureau["CREDIT_ACTIVE"] == "Bad Debt"
-    ).astype("int8")
+        (bureau["CREDIT_ACTIVE"] == "Bad Debt").fillna(False).astype("int8")
+    )
 
     # -----------------------------------------------------
     # Credit type features
@@ -526,18 +528,20 @@ def create_bureau_features(
     bureau["CREDIT_TYPE"] = bureau["CREDIT_TYPE"].astype("string").str.strip()
 
     bureau["CREDIT_TYPE_IS_CONSUMER"] = (
-        bureau["CREDIT_TYPE"] == "Consumer credit"
-    ).astype("int8")
-
-    bureau["CREDIT_TYPE_IS_CARD"] = (bureau["CREDIT_TYPE"] == "Credit card").astype(
-        "int8"
+        (bureau["CREDIT_TYPE"] == "Consumer credit").fillna(False).astype("int8")
     )
 
-    bureau["CREDIT_TYPE_IS_MORTGAGE"] = (bureau["CREDIT_TYPE"] == "Mortgage").astype(
-        "int8"
+    bureau["CREDIT_TYPE_IS_CARD"] = (
+        (bureau["CREDIT_TYPE"] == "Credit card").fillna(False).astype("int8")
     )
 
-    bureau["CREDIT_TYPE_IS_CAR"] = (bureau["CREDIT_TYPE"] == "Car loan").astype("int8")
+    bureau["CREDIT_TYPE_IS_MORTGAGE"] = (
+        (bureau["CREDIT_TYPE"] == "Mortgage").fillna(False).astype("int8")
+    )
+
+    bureau["CREDIT_TYPE_IS_CAR"] = (
+        (bureau["CREDIT_TYPE"] == "Car loan").fillna(False).astype("int8")
+    )
 
     # -----------------------------------------------------
     # Overdue features

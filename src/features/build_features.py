@@ -972,7 +972,7 @@ class FeaturePipeline:
             )
 
         # ------------------------------------------------
-        # Validate data types
+        # Validate and reconcile data types
         # ------------------------------------------------
 
         for column in train_features:
@@ -981,12 +981,36 @@ class FeaturePipeline:
 
             test_dtype = df_test[column].dtype
 
-            if train_dtype != test_dtype:
+            if train_dtype == test_dtype:
+                continue
 
-                raise TypeError(
-                    f"Train/test dtype mismatch for '{column}': "
-                    f"train={train_dtype}, test={test_dtype}"
-                )
+            if (
+                pd.api.types.is_numeric_dtype(train_dtype)
+                and pd.api.types.is_numeric_dtype(test_dtype)
+                and not pd.api.types.is_bool_dtype(train_dtype)
+                and not pd.api.types.is_bool_dtype(test_dtype)
+            ):
+
+                has_missing = df_train[column].isna().any() or df_test[column].isna().any()
+
+                if has_missing and (
+                    pd.api.types.is_integer_dtype(train_dtype)
+                    or pd.api.types.is_integer_dtype(test_dtype)
+                ):
+                    common_dtype: Any = np.float64
+                else:
+                    train_np = getattr(train_dtype, "numpy_dtype", train_dtype)
+                    test_np = getattr(test_dtype, "numpy_dtype", test_dtype)
+                    common_dtype = np.result_type(train_np, test_np)
+
+                df_train[column] = df_train[column].astype(common_dtype)
+                df_test[column] = df_test[column].astype(common_dtype)
+                continue
+
+            raise TypeError(
+                f"Train/test dtype mismatch for '{column}': "
+                f"train={train_dtype}, test={test_dtype}"
+            )
 
         logger.info(
             "Train/test schema successfully aligned. " "Features: %s",

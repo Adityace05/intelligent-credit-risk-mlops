@@ -35,29 +35,57 @@ class EDAReport:
         fig, axes = plt.subplots(1, 2, figsize=(14, 5))
         
         # Count plot
-        target_counts = self.df[self.target_col].value_counts()
+        target_counts = (
+            self.df[self.target_col]
+            .value_counts()
+            .reindex([0, 1], fill_value=0)
+        )
         colors = ["#2ecc71", "#e74c3c"]
-        axes[0].bar(["Repaid (0)", "Default (1)"], 
-                    target_counts.values, color=colors, edgecolor="black")
+        axes[0].bar(
+            ["Repaid (0)", "Default (1)"],
+            target_counts.values,
+            color=colors,
+            edgecolor="black",
+        )
         axes[0].set_title("Target Count", fontsize=14, fontweight="bold")
         axes[0].set_ylabel("Count")
+        offset = max(int(target_counts.max() * 0.02), 1)
         for i, v in enumerate(target_counts.values):
-            axes[0].text(i, v + 5000, f"{v:,}\n({v/len(self.df):.2%})",
-                        ha="center", fontsize=11)
-        
+            axes[0].text(
+                i,
+                v + offset,
+                f"{v:,}\n({v / max(len(self.df), 1):.2%})",
+                ha="center",
+                fontsize=11,
+            )
+
         # Pie chart
-        axes[1].pie(target_counts.values, labels=["Repaid", "Default"],
-                   autopct="%1.2f%%", colors=colors, startangle=90,
-                   explode=(0, 0.05), shadow=True)
+        axes[1].pie(
+            target_counts.values,
+            labels=["Repaid", "Default"],
+            autopct="%1.2f%%",
+            colors=colors,
+            startangle=90,
+            explode=(0, 0.05),
+            shadow=True,
+        )
         axes[1].set_title("Target Proportion", fontsize=14, fontweight="bold")
-        
+
         plt.tight_layout()
         path = self.reports_dir / "01_target_distribution.png"
         plt.savefig(path, bbox_inches="tight")
         plt.close()
-        
+
+        default_rate = float(self.df[self.target_col].mean()) * 100
+        repaid_rate = 100.0 - default_rate
+        ratio = (
+            f"{target_counts.loc[0] / target_counts.loc[1]:.1f}:1"
+            if target_counts.loc[1] > 0
+            else "N/A"
+        )
         self.insights.append(
-            f"**Class Imbalance:** 8.07% defaults vs 91.93% repaid (11.4:1 ratio). "
+            f"**Class Imbalance:** {default_rate:.2f}% defaults vs "
+            f"{repaid_rate:.2f}% repaid ({ratio} ratio). "
             f"Need techniques like class weights, SMOTE, or focal loss."
         )
         console.print(f"   ✅ Saved: {path}")
@@ -106,6 +134,10 @@ class EDAReport:
         num_cols = self.sample.select_dtypes(include=[np.number]).columns.tolist()
         exclude = ["SK_ID_CURR", "SK_ID_BUREAU", "SK_ID_PREV", self.target_col]
         num_cols = [c for c in num_cols if c not in exclude][:top_n]
+
+        if not num_cols:
+            console.print("   ⚠️ No numerical columns found")
+            return
         
         n_cols = 3
         n_rows = (len(num_cols) + n_cols - 1) // n_cols
@@ -138,9 +170,12 @@ class EDAReport:
     # ─── 4. Correlation Heatmap ───
     def plot_correlation_heatmap(self, top_n: int = 25):
         console.print("📊 Plotting correlation heatmap...")
-        
+
         # Top features correlated with target
         num_df = self.sample.select_dtypes(include=[np.number])
+        if self.target_col not in num_df.columns:
+            console.print("   ⚠️ Numeric target column not found for correlation heatmap")
+            return
         correlations = num_df.corr()[self.target_col].abs().sort_values(ascending=False)
         top_features = correlations.head(top_n).index.tolist()
         
@@ -169,35 +204,41 @@ class EDAReport:
     def plot_categorical_features(self, top_n: int = 6):
         console.print("📊 Plotting categorical features...")
         
-        cat_cols = self.df.select_dtypes(include=["category", "object"]).columns.tolist()
+        cat_cols = self.df.select_dtypes(include=["category", "object", "string"]).columns.tolist()
         cat_cols = [c for c in cat_cols if c != self.target_col][:top_n]
-        
+
         if not cat_cols:
             console.print("   ⚠️ No categorical columns found")
             return
-        
+
+        overall_rate = float(self.df[self.target_col].mean()) * 100
         n_cols = 2
         n_rows = (len(cat_cols) + n_cols - 1) // n_cols
-        
+
         fig, axes = plt.subplots(n_rows, n_cols, figsize=(15, n_rows * 4))
         axes = axes.flatten() if n_rows > 1 else axes
-        
+
         for i, col in enumerate(cat_cols):
             # Top categories by default rate
             grouped = self.df.groupby(col, observed=True)[self.target_col].agg(["mean", "count"])
             grouped = grouped[grouped["count"] > 100]  # min count filter
             grouped = grouped.sort_values("mean", ascending=False).head(15)
-            
+
             if len(grouped) == 0:
                 continue
-            
-            axes[i].barh(range(len(grouped)), grouped["mean"] * 100, 
-                        color="#9b59b6", edgecolor="black", alpha=0.7)
+
+            axes[i].barh(
+                range(len(grouped)),
+                grouped["mean"] * 100,
+                color="#9b59b6",
+                edgecolor="black",
+                alpha=0.7,
+            )
             axes[i].set_yticks(range(len(grouped)))
             axes[i].set_yticklabels(grouped.index.astype(str), fontsize=8)
             axes[i].set_xlabel("Default Rate (%)")
             axes[i].set_title(f"{col} (top 15 by default rate)", fontsize=10, fontweight="bold")
-            axes[i].axvline(8.07, color="red", linestyle="--", alpha=0.5, label="Overall avg")
+            axes[i].axvline(overall_rate, color="red", linestyle="--", alpha=0.5, label="Overall avg")
             axes[i].invert_yaxis()
         
         for j in range(len(cat_cols), len(axes)):
@@ -217,12 +258,18 @@ class EDAReport:
     # ─── 6. Target vs Numeric (Boxplots) ───
     def plot_target_boxplots(self, top_n: int = 6):
         console.print("📊 Plotting target vs numeric boxplots...")
-        
+
         # Features with highest correlation to target
         num_df = self.sample.select_dtypes(include=[np.number])
+        if self.target_col not in num_df.columns:
+            console.print("   ⚠️ Numeric target column not found for boxplots")
+            return
         correlations = num_df.corr()[self.target_col].abs().sort_values(ascending=False)
         top_features = [c for c in correlations.index 
                        if c not in [self.target_col, "SK_ID_CURR"]][:top_n]
+        if not top_features:
+            console.print("   ⚠️ No numeric features found for boxplots")
+            return
         
         n_cols = 2
         n_rows = (len(top_features) + n_cols - 1) // n_cols
@@ -269,12 +316,14 @@ class EDAReport:
     
     def _write_report(self):
         """Write markdown report"""
+        n_rows, n_cols = self.df.shape
+        default_rate = float(self.df[self.target_col].mean()) * 100
         report = f"""# 📊 EDA Report — Home Credit Default Risk
 
 **Generated:** Auto EDA  
-**Dataset:** 307,511 rows × 122 columns  
-**Target:** TARGET (0=repaid, 1=default)  
-**Default Rate:** 8.07%
+**Dataset:** {n_rows:,} rows × {n_cols:,} columns  
+**Target:** {self.target_col} (0=repaid, 1=default)  
+**Default Rate:** {default_rate:.2f}%
 
 ---
 

@@ -477,10 +477,11 @@ def load_csv(
 
     try:
 
-        read_csv_kwargs.setdefault(
-            "low_memory",
-            False,
-        )
+        if read_csv_kwargs.get("engine") != "python":
+            read_csv_kwargs.setdefault(
+                "low_memory",
+                False,
+            )
 
         df = pd.read_csv(
             path,

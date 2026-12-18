@@ -34,6 +34,7 @@ MISSING_CATEGORY = "__MISSING__"
 BEST_MODEL_INFO_FILES = (
     "best_model_info.json",
     "best_tuned_model_info.json",
+    "baseline_model_info.json",
 )
 
 MODEL_ARTIFACTS = {
@@ -41,6 +42,7 @@ MODEL_ARTIFACTS = {
     "lightgbm": (
         "lightgbm_model.pkl",
         "lightgbm_tuned_model.pkl",
+        "lightgbm_baseline_model.pkl",
     ),
     "catboost": ("catboost_model.pkl",),
 }
@@ -54,6 +56,7 @@ MODEL_ALIASES = {
     "lightgbm_tuned": "lightgbm",
     "lightgbmtuned": "lightgbm",
     "tuned_lightgbm": "lightgbm",
+    "lightgbm_baseline": "lightgbm",
     "cat": "catboost",
     "catboostclassifier": "catboost",
 }
@@ -425,6 +428,9 @@ def validate_metadata(
     if not isinstance(categorical, list):
         raise ValueError("categorical_columns must be a list.")
 
+    if len(categorical) != len(set(categorical)):
+        raise ValueError("Duplicate categorical columns detected.")
+
     if not isinstance(vocabularies, dict):
         raise ValueError("category_vocabularies must be a dictionary.")
 
@@ -452,6 +458,9 @@ def validate_metadata(
         "missing_category_token",
         MISSING_CATEGORY,
     )
+
+    if not isinstance(missing_token, str) or not missing_token:
+        raise ValueError("Invalid missing_category_token.")
 
     for column in columns:
 
@@ -491,7 +500,7 @@ def validate_metadata(
 
     if declared_count is not None:
 
-        if declared_count != len(columns):
+        if isinstance(declared_count, bool) or declared_count != len(columns):
             raise ValueError("n_features does not match feature_columns.")
 
     logger.info(
