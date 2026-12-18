@@ -75,7 +75,10 @@ _SERVING_CFG = _load_serving_config()
 METADATA_PATH = Path(
     os.getenv(
         "FEATURE_METADATA_PATH",
-        str(PROJECT_ROOT / _SERVING_CFG.get("metadata_file", "models/feature_metadata.json")),
+        str(
+            PROJECT_ROOT
+            / _SERVING_CFG.get("metadata_file", "models/feature_metadata.json")
+        ),
     )
 ).expanduser()
 
@@ -567,68 +570,23 @@ def load_model_artifacts() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initialize model during startup."""
+    """Initialize and shut down the prediction service."""
+
+    global model_ready
 
     try:
         load_model_artifacts()
         logger.info("API startup successful.")
+
+        yield
+
     except Exception:
-        logger.exception("API initialization failed.")
+        logger.exception("API lifecycle failed.")
         raise
 
-    yield
-
-    global model_ready
-    model_ready = False
-
-
-class _ServiceMetrics:
-    """Thread-safe in-memory operational telemetry for the serving API."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self.started_at = time.monotonic()
-        self.requests_total = 0
-        self.predictions_total = 0
-        self.errors_total = 0
-        self.decisions = {"APPROVE": 0, "REJECT": 0}
-        self.risk_bands = {"LOW": 0, "MEDIUM": 0, "HIGH": 0, "VERY_HIGH": 0}
-        self.latencies_ms: deque[float] = deque(maxlen=1000)
-
-    def record_request(self, latency_ms: float, status_code: int) -> None:
-        with self._lock:
-            self.requests_total += 1
-            self.latencies_ms.append(latency_ms)
-            if status_code >= 500:
-                self.errors_total += 1
-
-    def record_prediction(self, decision: str, risk_band: str) -> None:
-        with self._lock:
-            self.predictions_total += 1
-            if decision in self.decisions:
-                self.decisions[decision] += 1
-            if risk_band in self.risk_bands:
-                self.risk_bands[risk_band] += 1
-
-    def snapshot(self) -> dict[str, Any]:
-        with self._lock:
-            samples = list(self.latencies_ms)
-            avg_latency = float(np.mean(samples)) if samples else 0.0
-            p95_latency = float(np.percentile(samples, 95)) if samples else 0.0
-            return {
-                "uptime_seconds": round(time.monotonic() - self.started_at, 2),
-                "requests_total": self.requests_total,
-                "predictions_total": self.predictions_total,
-                "errors_total": self.errors_total,
-                "decisions": dict(self.decisions),
-                "risk_bands": dict(self.risk_bands),
-                "avg_latency_ms": round(avg_latency, 3),
-                "p95_latency_ms": round(p95_latency, 3),
-            }
-
-
-service_metrics = _ServiceMetrics()
-    logger.info("API shutdown completed.")
+    finally:
+        model_ready = False
+        logger.info("API shutdown completed.")
 
 
 # ============================================================
@@ -649,13 +607,22 @@ app = FastAPI(
 @app.middleware("http")
 async def add_observability_headers(request: Request, call_next):
     """Attach request ID, latency header, and update service telemetry."""
+
     request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
     start = time.perf_counter()
+
     response = await call_next(request)
+
     elapsed_ms = (time.perf_counter() - start) * 1000.0
-    service_metrics.record_request(elapsed_ms, response.status_code)
+
+    service_metrics.record_request(
+        elapsed_ms,
+        response.status_code,
+    )
+
     response.headers["X-Request-ID"] = request_id
     response.headers["X-Process-Time-Ms"] = f"{elapsed_ms:.2f}"
+
     return response
 
 

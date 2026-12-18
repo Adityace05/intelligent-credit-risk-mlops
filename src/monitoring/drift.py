@@ -34,6 +34,7 @@ EPSILON = 1e-6
 def _validate_dataframe(df: pd.DataFrame, name: str) -> None:
     if not isinstance(df, pd.DataFrame):
         raise TypeError(f"{name} must be a pandas DataFrame.")
+
     if df.empty:
         raise ValueError(f"{name} cannot be empty.")
 
@@ -47,14 +48,13 @@ def compute_psi_numeric(
     Calculate Population Stability Index (PSI) for a numeric feature.
 
     Uses quantile bin edges derived from the reference distribution.
-    Returns 0.0 if either series has no finite values or reference has
-    fewer than two unique finite values and identical support.
     """
 
-    if n_bins < 2:
-        raise ValueError("n_bins must be at least 2.")
+    if isinstance(n_bins, bool) or not isinstance(n_bins, int) or n_bins < 2:
+        raise ValueError("n_bins must be an integer of at least 2.")
 
     ref_vals = pd.to_numeric(reference, errors="coerce").to_numpy(dtype=np.float64)
+
     cur_vals = pd.to_numeric(current, errors="coerce").to_numpy(dtype=np.float64)
 
     ref_vals = ref_vals[np.isfinite(ref_vals)]
@@ -67,13 +67,21 @@ def compute_psi_numeric(
     edges = np.unique(np.quantile(ref_vals, quantiles))
 
     if len(edges) < 2:
-        # Reference is constant; check whether current values stay equal.
         const_val = ref_vals[0]
         cur_outside = float(np.mean(cur_vals != const_val))
+
         if cur_outside == 0.0:
             return 0.0
+
         ref_dist = np.array([1.0 - EPSILON, EPSILON])
-        cur_dist = np.array([max(1.0 - cur_outside, EPSILON), max(cur_outside, EPSILON)])
+
+        cur_dist = np.array(
+            [
+                max(1.0 - cur_outside, EPSILON),
+                max(cur_outside, EPSILON),
+            ]
+        )
+
         return float(np.sum((cur_dist - ref_dist) * np.log(cur_dist / ref_dist)))
 
     edges[0] = -np.inf
@@ -82,13 +90,23 @@ def compute_psi_numeric(
     ref_counts, _ = np.histogram(ref_vals, bins=edges)
     cur_counts, _ = np.histogram(cur_vals, bins=edges)
 
-    ref_pct = np.clip(ref_counts / len(ref_vals), EPSILON, None)
-    cur_pct = np.clip(cur_counts / len(cur_vals), EPSILON, None)
+    ref_pct = np.clip(
+        ref_counts / len(ref_vals),
+        EPSILON,
+        None,
+    )
+
+    cur_pct = np.clip(
+        cur_counts / len(cur_vals),
+        EPSILON,
+        None,
+    )
 
     ref_pct /= ref_pct.sum()
     cur_pct /= cur_pct.sum()
 
     psi = np.sum((cur_pct - ref_pct) * np.log(cur_pct / ref_pct))
+
     return float(max(0.0, psi))
 
 
@@ -105,24 +123,33 @@ def compute_psi_categorical(
     cur_freq = cur_str.value_counts(normalize=True)
 
     categories = sorted(set(ref_freq.index) | set(cur_freq.index))
+
     if not categories:
         return 0.0
 
-    ref_pct = np.array([max(float(ref_freq.get(cat, 0.0)), EPSILON) for cat in categories])
-    cur_pct = np.array([max(float(cur_freq.get(cat, 0.0)), EPSILON) for cat in categories])
+    ref_pct = np.array(
+        [max(float(ref_freq.get(cat, 0.0)), EPSILON) for cat in categories]
+    )
+
+    cur_pct = np.array(
+        [max(float(cur_freq.get(cat, 0.0)), EPSILON) for cat in categories]
+    )
 
     ref_pct /= ref_pct.sum()
     cur_pct /= cur_pct.sum()
 
     psi = np.sum((cur_pct - ref_pct) * np.log(cur_pct / ref_pct))
+
     return float(max(0.0, psi))
 
 
 def _classify_psi(psi: float) -> str:
     if psi >= PSI_ALERT_THRESHOLD:
         return "ALERT"
+
     if psi >= PSI_WARN_THRESHOLD:
         return "WARN"
+
     return "OK"
 
 
@@ -142,31 +169,52 @@ def generate_drift_report(
     _validate_dataframe(reference_df, "reference_df")
     _validate_dataframe(current_df, "current_df")
 
+    if isinstance(n_bins, bool) or not isinstance(n_bins, int) or n_bins < 2:
+        raise ValueError("n_bins must be an integer of at least 2.")
+
     if feature_columns is None:
         feature_columns = [
             col for col in reference_df.columns if col in current_df.columns
         ]
     else:
+        if not isinstance(feature_columns, list):
+            raise TypeError("feature_columns must be a list.")
+
+        if not all(isinstance(col, str) and col for col in feature_columns):
+            raise ValueError("Feature column names must be non-empty strings.")
+
+        if len(feature_columns) != len(set(feature_columns)):
+            raise ValueError("Duplicate feature columns detected.")
+
         missing_ref = set(feature_columns) - set(reference_df.columns)
         missing_cur = set(feature_columns) - set(current_df.columns)
+
         if missing_ref:
-            raise ValueError(f"Reference DataFrame missing columns: {sorted(missing_ref)[:10]}")
+            raise ValueError(
+                f"Reference DataFrame missing columns: " f"{sorted(missing_ref)[:10]}"
+            )
+
         if missing_cur:
-            raise ValueError(f"Current DataFrame missing columns: {sorted(missing_cur)[:10]}")
+            raise ValueError(
+                f"Current DataFrame missing columns: " f"{sorted(missing_cur)[:10]}"
+            )
 
     if not feature_columns:
         raise ValueError("No overlapping feature columns available for drift analysis.")
 
     per_feature: dict[str, dict[str, Any]] = {}
+
     alert_features: list[str] = []
     warn_features: list[str] = []
 
     for column in feature_columns:
+
         ref_col = reference_df[column]
         cur_col = current_df[column]
 
         ref_missing = float(ref_col.isna().mean())
         cur_missing = float(cur_col.isna().mean())
+
         missing_shift = abs(cur_missing - ref_missing)
 
         is_numeric = (
@@ -177,35 +225,81 @@ def generate_drift_report(
         )
 
         if is_numeric:
-            psi = compute_psi_numeric(ref_col, cur_col, n_bins=n_bins)
-            ref_finite = pd.to_numeric(ref_col, errors="coerce").dropna().to_numpy(dtype=np.float64)
-            cur_finite = pd.to_numeric(cur_col, errors="coerce").dropna().to_numpy(dtype=np.float64)
+
+            psi = compute_psi_numeric(
+                ref_col,
+                cur_col,
+                n_bins=n_bins,
+            )
+
+            ref_finite = pd.to_numeric(
+                ref_col,
+                errors="coerce",
+            ).to_numpy(dtype=np.float64)
+
+            cur_finite = pd.to_numeric(
+                cur_col,
+                errors="coerce",
+            ).to_numpy(dtype=np.float64)
+
             ref_finite = ref_finite[np.isfinite(ref_finite)]
             cur_finite = cur_finite[np.isfinite(cur_finite)]
 
             if len(ref_finite) > 0 and len(cur_finite) > 0:
-                ks_res = ks_2samp(ref_finite, cur_finite)
+
+                ks_res = ks_2samp(
+                    ref_finite,
+                    cur_finite,
+                )
+
                 ks_stat = float(ks_res.statistic)
                 ks_pvalue = float(ks_res.pvalue)
+
             else:
                 ks_stat = 0.0
                 ks_pvalue = 1.0
 
             feature_type = "numeric"
+
         else:
-            psi = compute_psi_categorical(ref_col, cur_col)
+
+            psi = compute_psi_categorical(
+                ref_col,
+                cur_col,
+            )
+
             ks_stat = None
             ks_pvalue = None
+
             feature_type = "categorical"
 
+        # ----------------------------------------------------
+        # Classify feature drift
+        # ----------------------------------------------------
+
         status = _classify_psi(psi)
+
+        # Missing-value shift produces at least a warning.
         if status == "OK" and missing_shift >= MISSING_SHIFT_WARN_THRESHOLD:
             status = "WARN"
 
+        # KS test detects statistically significant numeric drift.
+        if status == "OK" and ks_pvalue is not None and ks_pvalue < KS_PVALUE_THRESHOLD:
+            status = "WARN"
+
+        # ----------------------------------------------------
+        # Collect feature status
+        # ----------------------------------------------------
+
         if status == "ALERT":
             alert_features.append(column)
+
         elif status == "WARN":
             warn_features.append(column)
+
+        # ----------------------------------------------------
+        # Store feature report
+        # ----------------------------------------------------
 
         per_feature[column] = {
             "type": feature_type,
@@ -214,9 +308,13 @@ def generate_drift_report(
             "reference_missing_rate": round(ref_missing, 6),
             "current_missing_rate": round(cur_missing, 6),
             "missing_rate_shift": round(missing_shift, 6),
-            "ks_statistic": round(ks_stat, 6) if ks_stat is not None else None,
-            "ks_pvalue": round(ks_pvalue, 6) if ks_pvalue is not None else None,
+            "ks_statistic": (round(ks_stat, 6) if ks_stat is not None else None),
+            "ks_pvalue": (round(ks_pvalue, 6) if ks_pvalue is not None else None),
         }
+
+    # --------------------------------------------------------
+    # Overall drift status
+    # --------------------------------------------------------
 
     overall_status = "ALERT" if alert_features else ("WARN" if warn_features else "OK")
 
@@ -238,63 +336,3 @@ def generate_drift_report(
         },
         "features": per_feature,
     }
-
-
-def save_drift_report(report: dict[str, Any], output_path: str | Path) -> Path:
-    """Save a drift report atomically as JSON."""
-
-    path = Path(output_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    try:
-        with tmp_path.open("w", encoding="utf-8") as file:
-            json.dump(report, file, indent=2, allow_nan=False)
-        tmp_path.replace(path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
-    return path
-
-
-def _load_table(path: Path) -> pd.DataFrame:
-    suffix = path.suffix.lower()
-    if suffix == ".parquet":
-        return pd.read_parquet(path)
-    if suffix == ".csv":
-        return pd.read_csv(path)
-    raise ValueError(f"Unsupported file format '{suffix}'. Use .parquet or .csv.")
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Run feature drift monitoring.")
-    parser.add_argument("--reference", type=Path, required=True, help="Reference dataset path.")
-    parser.add_argument("--current", type=Path, required=True, help="Current dataset path.")
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=Path("reports/drift_report.json"),
-        help="Output JSON report path.",
-    )
-    args = parser.parse_args()
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-    )
-
-    ref_df = _load_table(args.reference)
-    cur_df = _load_table(args.current)
-    report = generate_drift_report(ref_df, cur_df)
-    saved = save_drift_report(report, args.output)
-    logger.info(
-        "Drift report saved to %s | Status=%s | Alerts=%d | Warnings=%d",
-        saved,
-        report["overall_status"],
-        report["n_alert_features"],
-        report["n_warn_features"],
-    )
-
-
-if __name__ == "__main__":
-    main()
